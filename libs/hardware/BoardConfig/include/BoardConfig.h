@@ -2023,7 +2023,7 @@ static_assert(ONEPAGE.displayWidth / 8 * ONEPAGE.displayHeight == 48000,
 //
 // Firmware-side by design (no profile field fits them; the consumer owns them
 // in its own pin header, which must agree with HARDWARE.md §1):
-//   * FSR force sensor — supply GPIO36, ADC sense GPIO6 (bodge-wired, §6).
+//   * FSR force sensors x3 — shared supply GPIO36, ADC sense GPIO8/7/9 (TOP/MID/BOT, bodge-wired, §6).
 //   * Capacitive touch pad on GPIO14 (TOUCH14, a single pad, not an I2C digitizer).
 //   * DRV2605L haptic driver at I2C 0x5A on the sensor bus, EN on GPIO1. It is an
 //     I2C waveform engine, not the GPIO-PWM motor HapticConfig describes, so

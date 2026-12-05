@@ -37,7 +37,7 @@ From the comment above `GLYPH_V1` (no profile field; see
 | Charge complete | STDBY GPIO33 (LOW = charge complete) |
 | Haptic driver | DRV2605L @ 0x5A on the sensor bus, EN GPIO1 |
 | Touch pad | GPIO14 (TOUCH14, single pad) |
-| FSR | supply GPIO36, sense GPIO6 (ADC1_CH5); bodge wires |
+| FSR ×3 | shared supply GPIO36, sense GPIO8 / GPIO7 / GPIO9 (TOP / MID / BOT, ADC1_CH7 / CH6 / CH8); bodge wires |
 | Reserved | GPIO35 is driven by the fitted but unused NAU7802 (0x2A); leave it an input |
 
 GPIO12 and GPIO13 have **no external pull-up**. `InputManager` configures every
@@ -62,7 +62,7 @@ restores 100 Hz.
 
 These have no `BoardProfile` field and stay in the consumer's own pin header:
 
-* **FSR force sensor** (GPIO36 supply, GPIO6 sense).
+* **FSR force sensors** (GPIO36 shared supply, GPIO8 / GPIO7 / GPIO9 sense).
 * **Capacitive touch pad** on GPIO14. It is one pad, not an I²C digitizer, so the
   profile says `NO_TOUCH`.
 * **DRV2605L haptics.** It is an I²C waveform engine, not the GPIO-PWM motor that
@@ -97,8 +97,6 @@ These have no `BoardProfile` field and stay in the consumer's own pin header:
 
 * **HALF refresh.** The duration of the warm `0x22 D7` sequence on this unit has
   not been measured.
-* **Tap thresholds.** The consumer's LIS2DW12 tap thresholds are ST's AN5038
-  starting values and have not been tuned.
 * **Viewable insets.** Default values; measure on the bezel.
 * **SPI clock.** 4 MHz is the GxEPD2 bring-up value. The driver may raise it.
 * **IMU axes.** `imuSwapXY` and the flips stay false; the consumer maps raw axes to
