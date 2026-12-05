@@ -2034,8 +2034,6 @@ static_assert(ONEPAGE.displayWidth / 8 * ONEPAGE.displayHeight == 48000,
 //   * NAU7802 at 0x2A is fitted but unused; it drives GPIO35, leave it an input.
 //
 // Pending hardware validation:
-//   * orientation — panel mount transform not yet measured against Ssd1683Driver;
-//     ships NO_FLIP (the GxEPD2 rotation-0 frame is landscape, USB to the left).
 //   * viewableInsets — default; measure on the bezel.
 //   * displaySpiHz — 4 MHz is the clock measured working under GxEPD2; the
 //     driver may raise it once validated.

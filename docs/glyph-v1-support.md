@@ -95,8 +95,6 @@ These have no `BoardProfile` field and stay in the consumer's own pin header:
 
 ## Pending hardware validation
 
-* **HALF refresh.** The duration of the warm `0x22 D7` sequence on this unit has
-  not been measured.
 * **Viewable insets.** Default values; measure on the bezel.
 * **SPI clock.** 4 MHz is the GxEPD2 bring-up value. The driver may raise it.
 * **IMU axes.** `imuSwapXY` and the flips stay false; the consumer maps raw axes to
