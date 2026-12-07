@@ -5101,6 +5101,43 @@ void testFreeInkAppHandlerOverflowFlag() {
   CHECK(app.handlerOverflowed());
 }
 
+// invalidateTransition(): every Nth is Full (0 = never); resetTransitionCount()
+// restarts the count; a lowered N still reaches a Full.
+void testFreeInkAppTransitionCount() {
+  FakeDrawTarget draw;
+  DeviceContext device{100, 100};
+  FreeInkApp<4, 1> app(draw, device);
+  app.render();  // the constructor's pending Full
+  auto step = [&app]() {
+    app.invalidateTransition();
+    const RefreshHint h = app.refreshHint();
+    app.render();
+    return h;
+  };
+  app.setTransitionFullEvery(3);
+  for (int round = 0; round < 2; ++round) {
+    CHECK(step() == RefreshHint::Fast);
+    CHECK(step() == RefreshHint::Fast);
+    CHECK(step() == RefreshHint::Full);
+  }
+  CHECK(step() == RefreshHint::Fast);
+  CHECK(step() == RefreshHint::Fast);
+  app.resetTransitionCount();  // the third would have been Full
+  CHECK(step() == RefreshHint::Fast);
+  CHECK(step() == RefreshHint::Fast);
+  CHECK(step() == RefreshHint::Full);
+
+  app.setTransitionFullEvery(0);
+  for (int i = 0; i < 300; ++i) CHECK(step() == RefreshHint::Fast);
+
+  app.setTransitionFullEvery(10);
+  app.resetTransitionCount();
+  for (int i = 0; i < 7; ++i) CHECK(step() == RefreshHint::Fast);
+  app.setTransitionFullEvery(3);  // count 7: 8 and 9 counted, 9 is a multiple of 3
+  CHECK(step() == RefreshHint::Fast);
+  CHECK(step() == RefreshHint::Full);
+}
+
 // setThemeRef() takes a pointer to a caller-owned atomic cell (not a raw
 // ThemeTokens*) so a caller can atomically swap which instance it points at
 // -- every app sharing the cell must pick up the change on its very next
@@ -5849,6 +5886,7 @@ int main() {
   testScreenAnchoredLayout();
   testFreeInkAppDispatchesScreenActions();
   testFreeInkAppHandlerOverflowFlag();
+  testFreeInkAppTransitionCount();
   testFreeInkAppSharedThemeRefFollowsAtomicSwap();
   testTextArea();
   testCapsuleSlider();

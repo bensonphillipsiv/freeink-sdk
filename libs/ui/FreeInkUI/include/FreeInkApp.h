@@ -859,6 +859,10 @@ public:
 
   // How often invalidateTransition() promotes to a full refresh (0 = never).
   void setTransitionFullEvery(uint8_t n) { transitionFullEvery_ = n; }
+  // Restart the count, so the next full comes N transitions from now. For a
+  // caller that has just started a full refresh of its own (a forced full
+  // already cleared the ghosting the periodic one is for).
+  void resetTransitionCount() { transitions_ = 0; }
 
   // Fill the whole target with this color before each paint. Frames do not
   // clear the target on their own — without this (or an app-side clear) the
