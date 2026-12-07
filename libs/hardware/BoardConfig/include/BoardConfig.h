@@ -355,12 +355,14 @@
 #endif
 #endif
 
-// Place the facade framebuffer(s) in PSRAM (heap, MALLOC_CAP_SPIRAM) instead of
-// static DRAM .bss. Default on for M5Paper v1.1: the classic ESP32 has tight
-// internal DRAM but 8MB PSRAM, and the 63KB 540x960 framebuffer does not fit in
-// .bss alongside the firmware. Every other device keeps the static DRAM array.
-// (The prebuilt Arduino-ESP32 libs disable BSS-in-PSRAM, so this is a runtime
-// heap allocation, not EXT_RAM_BSS_ATTR.)
+// Try PSRAM first (heap, MALLOC_CAP_SPIRAM) for the facade framebuffer(s).
+// Default on for M5Paper v1.1: the classic ESP32 has tight internal DRAM but
+// 8MB PSRAM, and the 63KB 540x960 framebuffer does not fit in internal RAM
+// alongside the firmware. The framebuffer is a runtime heap allocation on every
+// device (FreeInkDisplay::allocFrameBufferStorage()); with this off it is a
+// plain malloc(), and with it on a failed PSRAM allocation falls back to one.
+// (The prebuilt Arduino-ESP32 libs disable BSS-in-PSRAM, so EXT_RAM_BSS_ATTR
+// is not an option.)
 #ifndef FREEINK_FB_PSRAM
 #define FREEINK_FB_PSRAM (FREEINK_DEVICE_M5PAPER || FREEINK_DEVICE_PAPERMONO)
 #endif
@@ -2064,7 +2066,7 @@ constexpr BoardProfile GLYPH_V1 = {
     NO_FRONTLIGHT,
     NO_AUDIO,  // no output path; the PDM mic is the mic field
     NO_LEDS,   // no LED on the board
-    NO_FLIP,   // mount orientation pending validation; see note above
+    NO_FLIP,   // native scan reads upright with the landscape base (checked on the glass 2026-10-10)
     NO_SDMMC,
     NO_GAUGE,  // ADC battery path, no I2C fuel gauge
     // Microphone: MSM261DHT006 PDM mic — CLK GPIO5, DATA GPIO4, no enable pin
