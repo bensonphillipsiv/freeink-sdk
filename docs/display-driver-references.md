@@ -29,8 +29,8 @@ supply its own `Ssd1683Config` with `-DFREEINK_SSD1683_CONFIG=yourConfig`.
 | Init | `0x12`, 10 ms, BUSY; `0x01 2B 01 00`; `0x3C 01`; `0x18 80`; `0x11 03` | 300 gate lines; `mirrorY` ORs TB into the scan byte. Internal temperature sensor. RAM X is byte addressed. |
 | FULL | `0x21 40 00`, `0x22 F7`, `0x20` | OTP full waveform with temperature load. RED bypassed, so not differential. Powers down after. |
 | HALF (warm) | `0x21 40 00`, `0x1A 6E`, `0x22 D7`, `0x20` | Forced temperature selects the shorter OTP waveform. `0x6E` is GxEPD2's 2024-panel value, noted there as ok for 2023 panels. Powers down after. |
-| FAST | `0x21 00 00`, `0x22 FC`, `0x20` | OTP differential against RED (the previous frame). Rails stay up; `0x22 83` powers off when asked. |
-| Deep sleep | `0x22 83` if powered, then `0x10 01` | Mode 1 retains RAM; only RES# wakes it. `skipInitialResync()` and `beginFromDeepSleep()` rely on this. Sends nothing while the controller is already asleep. |
+| FAST | `0x21 00 00`, `0x22 FC`, `0x20` | OTP differential against RED (the previous frame). Rails stay up. Single-buffer mode then re-seeds `0x26` alone from the shown frame; when asked to power off it instead writes both planes from that frame (`0x26`, then `0x24`) and sends `0x22 83`, `0x20`. See [RAM plane sync before power-down](glyph-v1-support.md#ram-plane-sync-before-power-down). |
+| Deep sleep | After a single-buffer FAST not yet powered off: `0x26`, `0x24` (both planes from the frame `deepSleepWithFrame()` passes), `0x22 83`, `0x20`, `0x10 01`. Otherwise `0x22 83`, `0x20` if still powered, then `0x10 01`; after a FULL or HALF the bare `0x10 01` | Plane sync: see [RAM plane sync before power-down](glyph-v1-support.md#ram-plane-sync-before-power-down); without a frame (`deepSleep(bus)`) the planes are not synced. Mode 1 retains RAM; only RES# wakes it. `skipInitialResync()` and `beginFromDeepSleep()` rely on this. Sends nothing while the controller is already asleep. |
 
 BUSY is active high. The first paint after `begin()` promotes FAST to FULL,
 because a differential cannot clear whatever is on the glass at boot;

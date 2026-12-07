@@ -55,7 +55,9 @@ mechanism now instead of two.
   - `displayBufferAsync(mode)` — shadowed async (single-buffer allocates the
     48 KB shadow; caller may redraw fb immediately).
   - `displayBufferAsyncNoShadow(mode)` — no shadow; caller keeps fb intact
-    until the wait and re-seeds the baseline itself (the tiled-AA flow).
+    until the wait and re-seeds the baseline itself (the tiled-AA flow). fb
+    must also still hold the shown frame at `deepSleep()`, which hands it to
+    the driver as the displayed frame.
   - `triggerDisplay(mode, off)` / `triggerDisplayAsync(mode, off)` — CrossPoint
     compat names, same semantics as before.
 - **Finish/wait are aliases of one function**: `waitRefreshComplete()`,

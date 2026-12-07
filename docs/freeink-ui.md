@@ -167,7 +167,9 @@ Frames do not clear the target on their own — without `setClearColor()` (or an
 app-side clear) the previous screen shows through wherever the new one doesn't
 draw. For screen changes, `invalidateTransition()` requests a fast partial
 refresh with a periodic full refresh (every 6th by default, see
-`setTransitionFullEvery()`) to clear accumulated ghosting.
+`setTransitionFullEvery()`) to clear accumulated ghosting. `resetTransitionCount()`
+restarts the count, for a caller that has just started a full refresh of its
+own, so the next periodic full comes N transitions later.
 
 #### Input Snapshot
 

@@ -3,9 +3,12 @@
 `-DFREEINK_DEVICE_GLYPH=1` (`Board::Glyph`, profile name `glyph_v1`).
 
 A custom ESP32-S3-MINI-1-N4R2 board (4 MB quad flash, 2 MB quad PSRAM) behind a
-4.2" 400x300 B/W e-paper panel (GDEY042T81, SSD1683). Buttons only: two keys plus
-BOOT. It has a PDM microphone, a LIS2DW12 accelerometer, an ADC battery divider and
-a TP4056 charger. There is no SD slot, touch digitizer, frontlight or audio output.
+4.2" 400x300 B/W e-paper panel (GDEY042T81, SSD1683). In the profile the input is
+two keys plus BOOT (`InputStyle::DigitalButtons`); the board's real input is three
+force sensors, read by the consumer ([below](#consumer-side-by-design)), and the
+keys are a bench fallback not planned for the final product. It has a PDM
+microphone, a LIS2DW12 accelerometer, an ADC battery divider and a TP4056 charger.
+There is no SD slot, touch digitizer, frontlight or audio output.
 
 The pin source of truth in this SDK is the `GLYPH_V1` profile in
 `libs/hardware/BoardConfig/include/BoardConfig.h` and the comment block above it.
@@ -77,7 +80,8 @@ These have no `BoardProfile` field and stay in the consumer's own pin header:
 **Confirmed on hardware** on a Glyph v1, 2026-10-09/10:
 
 * **Panel (`Ssd1683Driver`).** FULL (`0x22 F7`) 1.64 s; FAST differential
-  (`0x22 FC`) 462 ms; a windowed refresh (`displayWindow`) 400 ms.
+  (`0x22 FC`) 462 ms; a windowed refresh (`displayWindow`) 400 ms. HALF (warm
+  `0x22 D7` with `0x1A 6E`) 1 798 ms, measured on the board 2026-10-16/17.
 * **Deep sleep and wake.** Deep sleep (`0x10 01`) with ext1 motion wake: the panel
   image and RAM are retained across sleep. On wake the consumer calls
   `beginFromDeepSleep()`, which leaves the controller asleep: RES#, SWRESET and
@@ -107,8 +111,8 @@ FC the controller exchanges which physical plane `0x24` (current) and `0x26`
 (previous) address, and a power-down or reset restores the default mapping.
 Re-seeding `0x26` alone after a partial is right only while the rails stay up.
 GxEPD2 writes the displayed frame to `0x26` and then `0x24` after every partial
-(`GxEPD2_420_GDEY042T81::writeImageAgain()`); doing that here also fixed it, at
-about 30 ms more SPI per partial (estimated).
+(`GxEPD2_420_GDEY042T81::writeImageAgain()`); doing that here was verified on the
+board to fix it too, at about 30 ms more SPI per partial (estimated).
 
 `Ssd1683Driver` instead re-seeds `0x26` alone after a partial and writes both
 planes just before any power-down that follows one: a partial's `turnOff`, and
@@ -118,7 +122,9 @@ comparing the two on the board. The frame comes from `FreeInkDisplay::deepSleep(
 through `PanelDriver::deepSleepWithFrame()` (no copy), so the framebuffer (or
 the async shadow) must still hold the frame on the glass when `deepSleep()` is
 called. A bare `PanelDriver::deepSleep(bus)` has no frame and cannot sync.
-Whether the exchange can be disabled in a register is not known.
+Whether the exchange can be disabled in a register is not known. The final,
+cleaned-up build of this change (`86a386f`) was not re-run on the board before
+it was merged; the owner confirmed the board check afterwards (2026-12-06).
 
 ## Pending hardware validation
 
