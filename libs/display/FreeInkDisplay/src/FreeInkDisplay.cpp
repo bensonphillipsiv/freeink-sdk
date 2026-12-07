@@ -1060,7 +1060,21 @@ void FreeInkDisplay::setCustomLUT(bool enabled, const unsigned char* lutData) {
 void FreeInkDisplay::deepSleep() {
   cancelGrayscalePass();
   syncPendingAsync();
-  if (_driver) _driver->deepSleep(_bus);
+  if (!_driver) return;
+  // The frame the glass shows, for a driver that rewrites controller RAM from
+  // it before powering down (SSD1683 plane sync). No copy: the shadow when
+  // the shadowed async path keeps one (the caller may have drawn since),
+  // otherwise the framebuffer itself (the no-shadow contract keeps it intact
+  // until the next present); dual-buffer, the swapped-in displayed buffer.
+#ifdef EINK_DISPLAY_SINGLE_BUFFER_MODE
+  uint8_t* const shown = (_shadowValid && _asyncShadow) ? _asyncShadow : frameBuffer;
+#else
+  uint8_t* const shown = frameBufferActive ? frameBufferActive : frameBuffer;
+#endif
+  // Inverted output went to the panel inverted (displayBuffer()).
+  if (shown && _inverted) invertBytes(shown, bufferSize);
+  _driver->deepSleepWithFrame(_bus, shown);
+  if (shown && _inverted) invertBytes(shown, bufferSize);
 }
 
 bool FreeInkDisplay::panelAsleep() const { return _driver && _driver->panelAsleep(); }

@@ -47,8 +47,14 @@ class Ssd1683Driver : public PanelDriver {
   // darkens the whole active area on every such cycle.
   void beginFromDeepSleep(EpdBus& bus) override;
   // 0x22 83 0x20 if the rails are up, then 0x10 01. Nothing while the panel is
-  // still asleep from a lazy wake or an earlier deepSleep().
+  // still asleep from a lazy wake or an earlier deepSleep(). Has no frame, so
+  // it cannot sync the RAM planes (syncPlanes()); hosts that ran single-buffer
+  // partials use deepSleepWithFrame().
   void deepSleep(EpdBus& bus) override;
+  // deepSleep(), preceded by syncPlanes(shownFrame) when a single-buffer
+  // partial left the planes differing. `shownFrame` must be the frame on the
+  // glass.
+  void deepSleepWithFrame(EpdBus& bus, const uint8_t* shownFrame) override;
   bool panelAsleep() const override { return _panelAsleep; }
   // The host asserts that the glass still shows the frame the controller RAM
   // holds, so the first paint may be a differential against it instead of a
@@ -81,6 +87,15 @@ class Ssd1683Driver : public PanelDriver {
   void ensureAwake(EpdBus& bus);
   void setRamArea(EpdBus& bus, uint16_t x, uint16_t y, uint16_t w, uint16_t h);
   void writeRam(EpdBus& bus, uint8_t ramCmd, const uint8_t* data, uint32_t size);
+  // `frame` to 0x26 then 0x24, full screen; clears _planesDiffer. Why and
+  // when: see the .cpp.
+  void syncPlanes(EpdBus& bus, const uint8_t* frame);
+  // The single-buffer re-seed after a FAST: 0x26 alone, or both planes when a
+  // power-off follows.
+  void reseedAfterPartial(EpdBus& bus, const uint8_t* fb);
+  // A power-off a refresh asked for (turnOff): planes synced first if they
+  // differ, then 0x22 83.
+  void runPendingPowerOff(EpdBus& bus, const uint8_t* shown);
   // async: fire MASTER_ACTIVATION and return without waiting on BUSY.
   void refresh(EpdBus& bus, RefreshMode mode, bool turnOff, bool async);
   // CLOCK/ANALOG off (0x83); no-op when the last sequence already powered down.
@@ -106,6 +121,10 @@ class Ssd1683Driver : public PanelDriver {
   // Async single-buffer FAST: RED must be re-seeded with the new frame after the
   // waveform, never during it.
   bool _pendingFrameSync = false;
+  // A single-buffer FAST re-seeded 0x26 alone since both planes last held the
+  // same frame (a FULL/HALF write or syncPlanes()). Correct while the rails
+  // stay up; every power-down while set syncs the planes first (syncPlanes()).
+  bool _planesDiffer = false;
   // First paint after begin(): a differential cannot clear whatever is on the
   // glass at boot, so FAST is promoted to FULL once. skipInitialResync() clears
   // it when the host knows the glass still shows the frame in controller RAM.

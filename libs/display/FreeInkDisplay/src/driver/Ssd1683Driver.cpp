@@ -80,6 +80,8 @@ void Ssd1683Driver::beginFromDeepSleep(EpdBus& bus) {
   _isScreenOn = false;
   _pendingPowerOff = false;
   _pendingFrameSync = false;
+  // The last boot's deepSleepWithFrame() synced the planes.
+  _planesDiffer = false;
   _needsInitialFull = false;
 }
 
@@ -193,17 +195,64 @@ bool Ssd1683Driver::displayStart(EpdBus& bus, const uint8_t* fb, const uint8_t* 
   return true;
 }
 
+// RAM plane sync. Symptom it fixes (Glyph v1 board, GDEY042T81, single-buffer
+// mode): after a power-down (0x22 83) or a reset (RES#, e.g. waking from deep
+// sleep) that followed a differential partial (0x22 FC), the next partial
+// compared against an older frame, so content the previous partial had
+// replaced stayed on the glass. A menu highlight moved by an odd number of
+// partials before a sleep stayed after the wake, an even number cleared, and
+// with a power-down after every partial nothing ever cleared.
+//
+// Working model, inferred from that board behaviour, not taken from a
+// datasheet: after each FC the controller exchanges which physical RAM plane
+// 0x24 (current) and 0x26 (previous) address, and a power-down or reset
+// restores the default mapping. Re-seeding 0x26 with the displayed frame after
+// a partial is then right while the rails stay up, but after an odd number of
+// FCs the restored mapping points 0x26 at the plane still holding the frame
+// from before the last partial. With both planes holding the displayed frame
+// the mapping no longer matters.
+//
+// GxEPD2 writes both planes after every partial for this panel
+// (GxEPD2_420_GDEY042T81::writeImageAgain(): 0x26, then 0x24); doing the same
+// here was also verified to fix it, at about 30 ms more SPI per partial (4 MHz,
+// estimated). This driver re-seeds 0x26 alone after a partial (_planesDiffer)
+// and writes both planes only just before the controller is powered down: a
+// partial's turnOff (runPendingPowerOff()) or deepSleepWithFrame(). Same
+// result, no per-partial cost. The frame given there must be the frame on the
+// glass; a plain deepSleep(bus) has none and cannot sync.
+void Ssd1683Driver::syncPlanes(EpdBus& bus, const uint8_t* frame) {
+  setRamArea(bus, 0, 0, _w, _h);
+  writeRam(bus, CMD_WRITE_RAM_RED, frame, _bufferSize);
+  setRamArea(bus, 0, 0, _w, _h);
+  writeRam(bus, CMD_WRITE_RAM_BW, frame, _bufferSize);
+  _planesDiffer = false;
+}
+
+// After an FC, 0x26 does not hold the frame just shown, so single-buffer mode
+// re-seeds it as the next baseline (syncPlanes() for why that alone is only
+// enough while the rails stay up).
+void Ssd1683Driver::reseedAfterPartial(EpdBus& bus, const uint8_t* fb) {
+  if (_pendingPowerOff) {
+    syncPlanes(bus, fb);
+    return;
+  }
+  setRamArea(bus, 0, 0, _w, _h);
+  writeRam(bus, CMD_WRITE_RAM_RED, fb, _bufferSize);
+  _planesDiffer = true;
+}
+
+void Ssd1683Driver::runPendingPowerOff(EpdBus& bus, const uint8_t* shown) {
+  if (!_pendingPowerOff) return;
+  _pendingPowerOff = false;
+  if (_planesDiffer && shown) syncPlanes(bus, shown);
+  powerOffController(bus);
+}
+
 void Ssd1683Driver::displayFinish(EpdBus& bus, const uint8_t* fb) {
   bus.waitRefreshComplete("refresh");
-  if (_pendingFrameSync && fb) {
-    setRamArea(bus, 0, 0, _w, _h);
-    writeRam(bus, CMD_WRITE_RAM_RED, fb, _bufferSize);
-  }
+  if (_pendingFrameSync && fb) reseedAfterPartial(bus, fb);
   _pendingFrameSync = false;
-  if (_pendingPowerOff) {
-    _pendingPowerOff = false;
-    powerOffController(bus);
-  }
+  runPendingPowerOff(bus, fb);
 }
 
 void Ssd1683Driver::displayImpl(EpdBus& bus, const uint8_t* fb, const uint8_t* prev, RefreshMode mode, bool turnOff,
@@ -224,27 +273,24 @@ void Ssd1683Driver::displayImpl(EpdBus& bus, const uint8_t* fb, const uint8_t* p
     writeRam(bus, CMD_WRITE_RAM_RED, fb, _bufferSize);
   } else if (prev != nullptr) {
     // Dual-buffer: RED holds the previous frame for the differential compare.
-    // Single-buffer: RED already holds it from the last refresh.
+    // Single-buffer: RED already holds it from the last refresh's re-seed (or
+    // both planes do, after a FULL/HALF or syncPlanes()).
     writeRam(bus, CMD_WRITE_RAM_RED, prev, _bufferSize);
   }
 
   refresh(bus, mode, turnOff, async);
+  // FULL/HALF wrote fb to both planes above.
+  if (mode != RefreshMode::Fast) _planesDiffer = false;
 
-  // FC does not copy BW into RED, so in single-buffer mode re-seed RED with the
-  // displayed frame as the next baseline. Async defers this to displayFinish().
+  // Single-buffer FAST: re-seed the baseline (reseedAfterPartial()). Async
+  // defers this to displayFinish().
   const bool needsSync = mode == RefreshMode::Fast && prev == nullptr;
   if (async) {
     _pendingFrameSync = needsSync;
     return;
   }
-  if (needsSync) {
-    setRamArea(bus, 0, 0, _w, _h);
-    writeRam(bus, CMD_WRITE_RAM_RED, fb, _bufferSize);
-  }
-  if (_pendingPowerOff) {
-    _pendingPowerOff = false;
-    powerOffController(bus);
-  }
+  if (needsSync) reseedAfterPartial(bus, fb);
+  runPendingPowerOff(bus, fb);
 }
 
 void Ssd1683Driver::displayWindow(EpdBus& bus, const uint8_t* fb, const uint8_t* prev, uint16_t x, uint16_t y,
@@ -282,14 +328,16 @@ void Ssd1683Driver::displayWindow(EpdBus& bus, const uint8_t* fb, const uint8_t*
   refresh(bus, RefreshMode::Fast, turnOff, /*async=*/false);
 
   if (prev == nullptr) {
-    setRamArea(bus, x, y, w, h);
-    writeRam(bus, CMD_WRITE_RAM_RED, windowBuffer.data(), windowBufferSize);
+    // Re-seed the window's 0x26; with turnOff, runPendingPowerOff() syncs both
+    // full planes from fb instead (syncPlanes()).
+    _planesDiffer = true;
+    if (!_pendingPowerOff) {
+      setRamArea(bus, x, y, w, h);
+      writeRam(bus, CMD_WRITE_RAM_RED, windowBuffer.data(), windowBufferSize);
+    }
   }
   setRamArea(bus, 0, 0, _w, _h);
-  if (_pendingPowerOff) {
-    _pendingPowerOff = false;
-    powerOffController(bus);
-  }
+  runPendingPowerOff(bus, fb);
 }
 
 void Ssd1683Driver::seedPreviousFrame(EpdBus& bus, const uint8_t* buf) {
@@ -299,10 +347,17 @@ void Ssd1683Driver::seedPreviousFrame(EpdBus& bus, const uint8_t* buf) {
   writeRam(bus, CMD_WRITE_RAM_RED, buf, _bufferSize);
 }
 
-void Ssd1683Driver::deepSleep(EpdBus& bus) {
+void Ssd1683Driver::deepSleep(EpdBus& bus) { deepSleepWithFrame(bus, nullptr); }
+
+void Ssd1683Driver::deepSleepWithFrame(EpdBus& bus, const uint8_t* shownFrame) {
   // Already asleep: a second 0x10 would need RES# + init first, and deep sleep
   // from that state is what darkens the glass. Send nothing.
   if (_panelAsleep) return;
+  // After a single-buffer partial: both planes first (syncPlanes()). Without a
+  // frame they stay as they are, and the next wake's first partial may compare
+  // against an older frame.
+  if (_planesDiffer && shownFrame) syncPlanes(bus, shownFrame);
+  _planesDiffer = false;
   powerOffController(bus);
   bus.cmd(CMD_DEEP_SLEEP);
   bus.data(DEEP_SLEEP_MODE1);

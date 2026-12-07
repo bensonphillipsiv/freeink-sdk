@@ -298,6 +298,9 @@ class FreeInkDisplay {
   void setCustomLUT(bool enabled, const unsigned char* lutData = nullptr);
 
   // Power management
+  // Hands the driver the displayed frame (no copy; PanelDriver::
+  // deepSleepWithFrame()), so after a no-shadow or blocking present the
+  // framebuffer must still hold the last presented frame here.
   void deepSleep();
   // True while the driver knows the panel is in deep sleep: deepSleep() ran, or
   // nothing has needed it since beginFromDeepSleep(). False on drivers that do

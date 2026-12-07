@@ -116,7 +116,8 @@ int main() {
   expectTail(bus, {0x00, 0x00}, 0xFC, -1);
   assert(bus.waits == 1 && d._isScreenOn);
 
-  // FAST, single-buffer: only BW before activation, then RED re-seeded with fb.
+  // FAST, single-buffer: only BW before activation, then RED re-seeded with fb
+  // (0x26 alone; the planes are synced before the next power-down).
   bus.clear();
   d.display(bus, fb.data(), nullptr, RefreshMode::Fast, false);
   const int act = find(bus, 0x20);
@@ -124,6 +125,7 @@ int main() {
   assert(find(bus, 0x24) >= 0 && find(bus, 0x24) < act && is(bus.writes[find(bus, 0x24)], 0x24, fb));
   assert(find(bus, 0x26) > act && is(bus.writes[find(bus, 0x26)], 0x26, fb));
   expectFullScreenArea(bus, act + 1);
+  assert(count(bus, 0x24) == 1 && is(bus.writes.back(), 0x26, fb) && d._planesDiffer);
   assert(bus.waits == 1);
 
   // FAST + turnOff: power down after the waveform.
@@ -314,6 +316,165 @@ int main() {
   } eager;
   eager.beginFromDeepSleep(bus);
   assert(eager.begins == 1 && eager.skips == 1);
+
+  // ---- RAM plane sync (Ssd1683Driver::syncPlanes()) ------------------------
+  // After a single-buffer partial only 0x26 is re-seeded; both planes are
+  // written just before any power-down that follows one.
+  {
+    const Bytes shown(15000, 0x3C);  // the frame handed to deepSleepWithFrame()
+
+    // Partial finish: RAM area + 0x26 fb, nothing else.
+    auto partial = [&](Ssd1683Driver& drv) {
+      bus.clear();
+      assert(drv.displayStart(bus, fb.data(), nullptr, RefreshMode::Fast, false));
+      assert(is(bus.writes[bus.writes.size() - 2], 0x22, {0xFC}) && count(bus, 0x26) == 0);
+      bus.clear();
+      drv.displayFinish(bus, fb.data());
+      assert(bus.writes.size() == 6);
+      expectFullScreenArea(bus, 0);
+      assert(is(bus.writes[5], 0x26, fb));
+      assert(bus.waits == 1 && drv._isScreenOn && drv._planesDiffer);
+    };
+    // Sync then sleep: 0x26 shown, 0x24 shown, 0x22 83, 0x20, 0x10 01.
+    auto expectSyncedSleep = [&](const Bytes& frame) {
+      assert(bus.writes.size() == 15);
+      expectFullScreenArea(bus, 0);
+      assert(is(bus.writes[5], 0x26, frame));
+      expectFullScreenArea(bus, 6);
+      assert(is(bus.writes[11], 0x24, frame));
+      assert(is(bus.writes[12], 0x22, {0x83}) && is(bus.writes[13], 0x20, {}) && is(bus.writes[14], 0x10, {0x01}));
+      assert(bus.waits == 1);  // the power-down
+    };
+
+    // Deep sleep after 1, 2 and 3 partials (each boot a lazy wake, as on Glyph).
+    for (int n = 1; n <= 3; ++n) {
+      Ssd1683Driver b;
+      b.beginFromDeepSleep(bus);
+      for (int i = 0; i < n; ++i) partial(b);
+      bus.clear();
+      b.deepSleepWithFrame(bus, shown.data());
+      expectSyncedSleep(shown);
+      assert(b.panelAsleep() && !b._planesDiffer);
+      // Asleep: a second sleep sends nothing.
+      bus.clear();
+      b.deepSleepWithFrame(bus, shown.data());
+      assert(bus.writes.empty());
+    }
+
+    // The sync path with a sync (blocking) partial too.
+    {
+      Ssd1683Driver b;
+      b.beginFromDeepSleep(bus);
+      bus.clear();
+      b.display(bus, fb.data(), nullptr, RefreshMode::Fast, false);
+      const int a = find(bus, 0x20);
+      assert(count(bus, 0x26) == 1 && find(bus, 0x26) > a && count(bus, 0x24) == 1 && find(bus, 0x24) < a);
+      assert(is(bus.writes.back(), 0x26, fb) && b._planesDiffer);
+      bus.clear();
+      b.deepSleepWithFrame(bus, fb.data());
+      expectSyncedSleep(fb);
+    }
+
+    // Deep sleep after a full (and after partials then a full): bare 0x10 01.
+    {
+      Ssd1683Driver b;
+      b.begin(bus);
+      bus.clear();
+      b.display(bus, fb.data(), nullptr, RefreshMode::Fast, false);  // promoted to F7
+      expectTail(bus, {0x40, 0x00}, 0xF7, -1);
+      bus.clear();
+      b.deepSleepWithFrame(bus, shown.data());
+      assert(bus.writes.size() == 1 && is(bus.writes[0], 0x10, {0x01}) && bus.waits == 0);
+
+      b.beginFromDeepSleep(bus);
+      partial(b);
+      partial(b);
+      partial(b);
+      bus.clear();
+      b.display(bus, fb.data(), nullptr, RefreshMode::Half, false);
+      assert(!b._planesDiffer && !b._isScreenOn);
+      bus.clear();
+      b.deepSleepWithFrame(bus, shown.data());
+      assert(bus.writes.size() == 1 && is(bus.writes[0], 0x10, {0x01}) && bus.waits == 0);
+    }
+
+    // Quiet cycle: lazy wake, no present, sleep: nothing sent, no sync.
+    {
+      Ssd1683Driver b;
+      bus.clear();
+      b.beginFromDeepSleep(bus);
+      b.deepSleepWithFrame(bus, shown.data());
+      assert(bus.writes.empty() && bus.resets == 0 && bus.waits == 0);
+    }
+
+    // Partial with turnOff: both planes before 0x22 83 (async and blocking);
+    // the deep sleep after it is the bare 0x10 01.
+    {
+      Ssd1683Driver b;
+      b.beginFromDeepSleep(bus);
+      partial(b);  // an earlier partial left the planes differing
+      bus.clear();
+      assert(b.displayStart(bus, fb.data(), nullptr, RefreshMode::Fast, true));
+      bus.clear();
+      b.displayFinish(bus, fb.data());
+      assert(bus.writes.size() == 14);
+      expectFullScreenArea(bus, 0);
+      assert(is(bus.writes[5], 0x26, fb));
+      expectFullScreenArea(bus, 6);
+      assert(is(bus.writes[11], 0x24, fb));
+      assert(is(bus.writes[12], 0x22, {0x83}) && is(bus.writes[13], 0x20, {}));
+      assert(bus.waits == 2 && !b._isScreenOn && !b._planesDiffer);
+      bus.clear();
+      b.deepSleepWithFrame(bus, shown.data());
+      assert(bus.writes.size() == 1 && is(bus.writes[0], 0x10, {0x01}));
+
+      b.beginFromDeepSleep(bus);
+      bus.clear();
+      b.display(bus, fb.data(), nullptr, RefreshMode::Fast, true);
+      {
+        const int a = find(bus, 0x20);
+        assert(is(bus.writes[a - 1], 0x22, {0xFC}));
+        assert(count(bus, 0x26) == 1 && is(bus.writes[find(bus, 0x26)], 0x26, fb) && find(bus, 0x26) > a);
+        assert(count(bus, 0x24) == 2 && is(bus.writes[bus.writes.size() - 3], 0x24, fb));
+        assert(is(bus.writes[bus.writes.size() - 2], 0x22, {0x83}) && is(bus.writes.back(), 0x20, {}));
+      }
+    }
+
+    // Window partial: the window's 0x26 only; the sleep syncs both full planes
+    // from the frame. Window + turnOff: full planes before 0x22 83.
+    {
+      Ssd1683Driver b;
+      b.beginFromDeepSleep(bus);
+      bus.clear();
+      b.displayWindow(bus, framed.data(), nullptr, 8, 10, 16, 20, false);
+      const int a = find(bus, 0x20);
+      assert(count(bus, 0x24) == 1 && find(bus, 0x24) < a);
+      assert(count(bus, 0x26) == 1 && find(bus, 0x26) > a && bus.writes[find(bus, 0x26)].bytes.size() == 40);
+      expectFullScreenArea(bus, bus.writes.size() - 5);
+      assert(b._planesDiffer);
+      bus.clear();
+      b.deepSleepWithFrame(bus, framed.data());
+      expectSyncedSleep(framed);
+
+      b.beginFromDeepSleep(bus);
+      bus.clear();
+      b.displayWindow(bus, framed.data(), nullptr, 8, 10, 16, 20, true);
+      const int wa = find(bus, 0x20);
+      assert(count(bus, 0x26) == 1 && find(bus, 0x26) > wa && is(bus.writes[find(bus, 0x26)], 0x26, framed));
+      assert(is(bus.writes[bus.writes.size() - 3], 0x24, framed));
+      assert(is(bus.writes[bus.writes.size() - 2], 0x22, {0x83}) && !b._planesDiffer);
+    }
+
+    // deepSleep() without a frame cannot sync: power-down and sleep only.
+    {
+      Ssd1683Driver b;
+      b.beginFromDeepSleep(bus);
+      partial(b);
+      bus.clear();
+      b.deepSleep(bus);
+      assert(bus.writes.size() == 3 && is(bus.writes[0], 0x22, {0x83}) && is(bus.writes[2], 0x10, {0x01}));
+    }
+  }
 
   // mirrorY sets the TB bit in the scan byte.
   BoardConfig::ACTIVE.orientation.mirrorY = true;

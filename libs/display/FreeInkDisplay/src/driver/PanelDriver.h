@@ -58,6 +58,14 @@ class PanelDriver {
     skipInitialResync();
   }
   virtual void deepSleep(EpdBus& bus) = 0;
+  // deepSleep() with the frame the glass shows (the facade's displayed frame,
+  // never a copy), for a driver that rewrites controller RAM from it before
+  // powering down (SSD1683: Ssd1683Driver::syncPlanes()). May be null. The
+  // default ignores it.
+  virtual void deepSleepWithFrame(EpdBus& bus, const uint8_t* shownFrame) {
+    (void)shownFrame;
+    deepSleep(bus);
+  }
   // True while the driver knows the controller is in deep sleep (after
   // deepSleep(), or untouched since beginFromDeepSleep()). Drivers that do not
   // track it report false.

@@ -93,6 +93,33 @@ These have no `BoardProfile` field and stay in the consumer's own pin header:
 * **PDM mic.** Streams at 16 kHz with `pdmDownsample` 16. The consumer's rate check
   passed: 3072 bytes in 105 ms against 3200 expected.
 
+## RAM plane sync before power-down
+
+Found on a Glyph v1 on 2026-12-06. In single-buffer mode, after a power-down
+(`0x22 83`) or a reset (RES#, e.g. the first refresh after a deep-sleep wake)
+that followed an odd number of FAST partials (`0x22 FC`), the next partial
+compared against an older frame: a menu highlight the last partial had moved
+away from stayed on the glass. With a power-down after every partial nothing
+ever cleared.
+
+Cause, inferred from that behaviour rather than from the datasheet: after each
+FC the controller exchanges which physical plane `0x24` (current) and `0x26`
+(previous) address, and a power-down or reset restores the default mapping.
+Re-seeding `0x26` alone after a partial is right only while the rails stay up.
+GxEPD2 writes the displayed frame to `0x26` and then `0x24` after every partial
+(`GxEPD2_420_GDEY042T81::writeImageAgain()`); doing that here also fixed it, at
+about 30 ms more SPI per partial (estimated).
+
+`Ssd1683Driver` instead re-seeds `0x26` alone after a partial and writes both
+planes just before any power-down that follows one: a partial's `turnOff`, and
+deep sleep (`0x26`, `0x24`, `0x22 83`, `0x20`, `0x10 01`; after a FULL or HALF the
+bare `0x10 01`). Same result, no per-partial cost; this was chosen after
+comparing the two on the board. The frame comes from `FreeInkDisplay::deepSleep()`
+through `PanelDriver::deepSleepWithFrame()` (no copy), so the framebuffer (or
+the async shadow) must still hold the frame on the glass when `deepSleep()` is
+called. A bare `PanelDriver::deepSleep(bus)` has no frame and cannot sync.
+Whether the exchange can be disabled in a register is not known.
+
 ## Pending hardware validation
 
 * **Viewable insets.** Default values; measure on the bezel.
