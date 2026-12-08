@@ -85,8 +85,8 @@ class Font {
 
 // A Font that can also rasterize — what PageRenderer and FontChain
 // consume. TtfFont implements it over stb_truetype; FreeInkUI's opt-in
-// FreeInkUIBookFont.h implements it over the bundled bitmap font so books
-// render with no font files at all.
+// FreeInkUIBitmapBookFont.h implements it over the bundled bitmap font so
+// books render with no font files at all.
 class RasterFont : public Font {
  public:
   virtual bool hasGlyph(uint32_t codepoint) const = 0;

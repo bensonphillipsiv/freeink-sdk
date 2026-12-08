@@ -1457,10 +1457,14 @@ component set:
   card.
 - **Opt-in bridges** (compilable only when the paired library is present,
   like `FreeInkUIGfxRenderer.h`):
-  - `FreeInkUIBookFont.h` — `BitmapBookFont` lets FreeInkBook read books
-    with the bundled bitmap font (typographic punctuation normalized to
-    ASCII equivalents), and `TtfGlyphSource` adapts a FreeInkBook `TtfFont`
-    as the chrome glyph fallback above.
+  - `FreeInkUIBitmapBookFont.h` — `BitmapBookFont` lets FreeInkBook read
+    books with the bundled bitmap font (typographic punctuation normalized
+    to ASCII equivalents). It includes only the font headers, not the
+    DisplayTarget.
+  - `FreeInkUIBookFont.h` — `TtfGlyphSource` adapts a FreeInkBook `TtfFont`
+    as the chrome glyph fallback above. It includes
+    `FreeInkUIBitmapBookFont.h`, so `BitmapBookFont` is available from it
+    too.
   - `FreeInkUIIcon.h` — `bitmapFromIcon()` adapts `freeink::Icon` assets
     (generated at any size by `libs/assets/Icons/tools/gen_icons.py`) to
     the `BitmapRef` every component takes.
