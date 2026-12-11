@@ -126,9 +126,74 @@ Whether the exchange can be disabled in a register is not known. The final,
 cleaned-up build of this change (`86a386f`) was not re-run on the board before
 it was merged; the owner confirmed the board check afterwards (2026-12-06).
 
+## Four-tone grayscale
+
+`Ssd1683Driver` advertises `GrayscaleMode::Absolute` (see
+[grayscale capabilities](grayscale-capabilities.md)): black, dark grey, light grey
+and white, from complete planes or strips. Overlay (anti-aliasing masks over a
+B/W base) is not implemented.
+
+**Inherited, not measured here.** The waveform is the 233-byte table in
+`libs/display/FreeInkDisplay/src/lut/Ssd1683Luts.h` (227 bytes for `0x32`, then the
+`0x3F`, `0x03`, `0x04` and `0x2C` values), with border `0x3C 03` and soft start
+`0x0C 8B 9C A4 0F`. It is `LUT_ALL` from Waveshare's `epd4in2_V2` (MIT-style
+notice, reproduced in the header); Adafruit_EPD's `ThinkInk_420_Grayscale4_MFGN.h`
+(MIT) carries the same bytes. The register order and values follow those two
+drivers. It is one waveform with no temperature compensation: the driver sends it
+whatever the temperature, and its behaviour away from room temperature is
+unknown.
+
+**Measured on a Glyph v1, 2026-12-11, room temperature**, with a raw-SPI
+experiment sending the same bytes as this driver:
+
+* The sequence works: `0x21 00 00`, `0x3C 03`, `0x0C 8B 9C A4 0F`, the table to
+  `0x32`, `0x3F 07`, `0x03 17`, `0x04 41 A8 32`, `0x2C 30`, one plane to `0x24` and
+  one to `0x26`, `0x22 CF`, `0x20`. BUSY stays high 5 377 ms; `0xCF` powers the
+  rails down itself.
+* Tone codes as (`0x24` bit, `0x26` bit): black (0,0), dark (1,0), light (0,1),
+  white (1,1). That is the SDK's Absolute encoding with the LSB plane to `0x24` and
+  the MSB plane to `0x26`, so the driver sends the planes unchanged.
+* Back to black and white: a warm full (HALF, `0x22 D7` with `0x1A 6E`) straight
+  after a grey refresh leaves no trace, with or without RES# + init first, and a
+  differential partial after that full is clean.
+* A grey picture, deep sleep (`0x10 01`), RES# + init, then a warm full: clean.
+  The same with a partial and no full first: heavy ghosting. So after grey a full
+  must come before any partial, across a deep sleep too.
+* Without the table's VCOM write (`0x2C`) the result looked almost the same. The
+  driver keeps the write, as the reference drivers do.
+
+The experiment sent the registers before the planes; the driver uploads the
+planes first (the facade's upload calls) and sends the registers just before the
+activation. The registers do not touch RAM, but this order was not itself run on
+the board.
+
+What the driver does with that:
+
+* `displayGrayscaleBase(GrayscaleMode::Absolute)` paints nothing. If a FAST left
+  the rails up it powers them down first (`0x22 83`), so the planes are written
+  with the default plane mapping (see [RAM plane sync](#ram-plane-sync-before-power-down)).
+* The planes go to `0x24` (LSB) and `0x26` (MSB); `displayGrayBuffer()` sends the
+  registers, `0x22 CF`, `0x20` and waits. `displayGrayBufferAsync()` returns once
+  `0x20` is sent; `refreshBusy()` and `waitRefreshComplete()` finish it.
+* The next B/W refresh re-initialises the controller (SWRESET and the B/W
+  registers; RAM is kept) and a FAST or window is promoted to HALF with both
+  planes written. A FULL stays FULL. The first refresh after an in-boot deep sleep
+  is promoted to FULL as before.
+* A deep sleep after a grey refresh sends only `0x10 01`: no plane sync and no
+  power-down. After a pass cancelled before its refresh (grey rows in RAM, B/W on
+  the glass) `deepSleepWithFrame()` first writes both planes from the shown frame,
+  so the next boot's first partial compares against what the glass shows.
+* The driver's state does not survive a deep sleep of the MCU. A consumer that
+  wakes with grey on the glass calls `requestResync()` (after
+  `beginFromDeepSleep()`, before the first paint) to get the HALF.
+
 ## Pending hardware validation
 
 * **Viewable insets.** Default values; measure on the bezel.
 * **SPI clock.** 4 MHz is the GxEPD2 bring-up value. The driver may raise it.
 * **IMU axes.** `imuSwapXY` and the flips stay false; the consumer maps raw axes to
   panel edges.
+* **Four-tone grayscale in the cold.** `Ssd1683Driver`'s pass, with its
+  plane-first order and the asynchronous path, ran on Glyph v1 through the
+  consumer firmware (two images, 5 502 ms and 5 504 ms), as did the resync after
+  a wake. Grey at temperatures other than room temperature is untested.

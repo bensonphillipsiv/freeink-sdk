@@ -33,7 +33,8 @@ full-plane uploads, retaining their controller-specific gate padding and polarit
 UC8279 selects its existing image-quality bank explicitly; UC8179 retains its
 existing stock grayscale bank. This is an input-contract integration, not a new
 UC8179 waveform or a promise of improved physical tone separation. Paper Mono
-retains its existing path.
+retains its existing path. The SSD1683 (Glyph v1, GDEY042T81) advertises Absolute
+only, from complete planes or strips; it has no Overlay mode.
 
 The X3 uploads the stock XTH4 rows to registers 20/24/22/23/21. The SSD1677
 driver complements the common host planes for the native factory selectors;
@@ -43,12 +44,34 @@ input mode without displaying a B/W intermediate image (`base = Combined`).
 UltraChip modes retain their controller-specific B/W conditioning, so callers
 still prepare the actual B/W image and call the same typed entry point.
 
+The SSD1683 writes the LSB plane to `0x24` and the MSB plane to `0x26` with no
+conversion, then loads a host-supplied four-tone waveform (`src/lut/Ssd1683Luts.h`,
+the table Waveshare's `epd4in2_V2` and Adafruit's `ThinkInk_420_Grayscale4_MFGN`
+drivers send) and activates it once with `0x22 CF`, which powers the rails down
+after. The typed base call paints nothing (`base = Combined`). The refresh holds
+BUSY for about 5.4 s, so `displayGrayBufferAsync()` (below) is the useful call
+there. The next B/W refresh after the pass runs as HALF with both planes
+written, re-initialising the controller first if a grey refresh ran. A deep sleep
+straight after a grey refresh sends only `0x10 01`; after a pass that was
+cancelled before its refresh, it first rewrites both planes from the shown
+frame. The driver's state does not survive a deep sleep of the MCU: a host
+that wakes with grey on the glass calls `requestResync()` before its first paint
+to get the same clean refresh. What was measured on hardware, and what was not, is
+in [Glyph v1 support](glyph-v1-support.md#four-tone-grayscale).
+
 ```cpp
 if (display.displayGrayscaleBase(freeink::GrayscaleMode::Absolute)) {
   display.copyGrayscaleBuffers(absoluteLsb, absoluteMsb);
   display.displayGrayBuffer();
 }
 ```
+
+`displayGrayBufferAsync()` is `displayGrayBuffer()` for an Absolute or Direct
+pass that returns once the waveform has started, on a driver that overrides
+`PanelDriver::displayGrayStart()` (SSD1683). Poll `refreshBusy()`; finish with
+`waitRefreshComplete()` or any blocking display call. Until then leave the
+framebuffer alone, as for `displayBufferAsyncNoShadow()`. On other drivers it
+blocks, exactly like `displayGrayBuffer()`.
 
 The typed base call fixes the mode before any plane upload. It returns false
 without painting a base if the mode is unavailable. Complete-plane calls or
@@ -118,7 +141,10 @@ to the sibling SDK checkout).
 
 The display host tests cover mode selection, exact selector polarity, full/strip
 equivalence, incomplete uploads, LUT mapping, power state, recovery, inversion,
-and wake, alongside the existing X3/Pro transfer and lifecycle checks. CrossPoint
+and wake, alongside the existing X3/Pro transfer and lifecycle checks. The
+SSD1683 suite checks the exact grey byte sequence from planes and from strips,
+the asynchronous start and finish, the B/W recovery, deep sleep after grey and
+`requestResync()`. CrossPoint
 tests the four-tone pixel encoding and the separate image/AA quantizers. On hardware, compare AA page turns,
 image pages, inverted reading, and the first page after wake. Include Paper Mono
 for combined-base behavior; the capability refactor changes no waveform tables.

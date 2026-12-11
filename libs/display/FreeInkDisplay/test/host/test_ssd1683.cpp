@@ -5,8 +5,10 @@
 #include <vector>
 #include <BoardConfig.h>
 #define private public
+#include "FreeInkDisplay.h"
 #include "src/driver/Ssd1683Driver.h"
 #undef private
+#include "src/lut/Ssd1683Luts.h"
 
 using namespace freeink;
 using Bytes = std::vector<uint8_t>;
@@ -49,6 +51,175 @@ static void expectFullScreenArea(const EpdBus& bus, size_t at) {
   assert(is(bus.writes[at + 4], 0x4F, {0, 0}));
 }
 
+// A plane-sized buffer with no repeating byte pattern.
+static Bytes pattern(unsigned seed) {
+  Bytes b(15000);
+  for (size_t i = 0; i < b.size(); ++i) b[i] = static_cast<uint8_t>((i * 37 + i / 50 * 11 + seed) ^ (i >> 8));
+  return b;
+}
+
+// The grey refresh from `at`: 0x21 00 00, border 03, soft start, the 227-byte
+// table, 0x3F 07, 0x03 17, 0x04 41 A8 32, 0x2C 30, 0x22 CF, 0x20. Ten writes.
+static void expectGraySequence(const EpdBus& bus, size_t at) {
+  assert(bus.writes.size() >= at + 10);
+  assert(is(bus.writes[at], 0x21, {0x00, 0x00}));
+  assert(is(bus.writes[at + 1], 0x3C, {0x03}));
+  assert(is(bus.writes[at + 2], 0x0C, {0x8B, 0x9C, 0xA4, 0x0F}));
+  assert(is(bus.writes[at + 3], 0x32, Bytes(lut_ssd1683_gray4, lut_ssd1683_gray4 + 227)));
+  assert(is(bus.writes[at + 4], 0x3F, {0x07}));
+  assert(is(bus.writes[at + 5], 0x03, {0x17}));
+  assert(is(bus.writes[at + 6], 0x04, {0x41, 0xA8, 0x32}));
+  assert(is(bus.writes[at + 7], 0x2C, {0x30}));
+  assert(is(bus.writes[at + 8], 0x22, {0xCF}));
+  assert(is(bus.writes[at + 9], 0x20, {}));
+}
+
+// Concatenated payloads of every write of `command`.
+static Bytes plane(const EpdBus& bus, uint8_t command) {
+  Bytes out;
+  for (const Write& w : bus.writes)
+    if (w.command == command) out.insert(out.end(), w.bytes.begin(), w.bytes.end());
+  return out;
+}
+
+// The grey pass through the facade (Glyph's single-driver selection).
+static void testFacadeGray() {
+  FreeInkDisplay display(1, 2, 3, 4, 5, 6);
+  display.begin();
+  auto& drv = static_cast<Ssd1683Driver&>(*display._driver);
+  EpdBus& bus = display._bus;
+  const Bytes lsb = pattern(5), msb = pattern(6);
+  const auto caps = display.grayscaleCapabilities(GrayscaleMode::Absolute);
+  assert(caps.supported() && caps.base == GrayscaleBase::Combined && caps.stripUploads && !caps.asyncBase);
+  assert(!display.grayscaleCapabilities(GrayscaleMode::Overlay).supported());
+  display.displayBuffer(FreeInkDisplay::FAST_REFRESH);  // the first paint, promoted to FULL
+
+  // Blocking, from full planes: the planes, the grey sequence, one wait.
+  assert(display.displayGrayscaleBase(GrayscaleMode::Absolute));
+  bus.clear();
+  display.copyGrayscaleBuffers(lsb.data(), msb.data());
+  display.displayGrayBuffer();
+  assert(bus.writes.size() == 22 && is(bus.writes[5], 0x24, lsb) && is(bus.writes[11], 0x26, msb));
+  expectGraySequence(bus, 12);
+  assert(bus.waits == 1 && !display.isRefreshPending() && drv._needsGrayClear);
+
+  // Async, from strips: the same sequence, nothing waited until the finish.
+  assert(display.displayGrayscaleBase(GrayscaleMode::Absolute));
+  bus.clear();
+  for (uint16_t y = 0; y < 300; y += 100) {
+    display.writeGrayscalePlaneStrip(FreeInkDisplay::GRAY_PLANE_LSB, lsb.data() + y * 50, y, 100);
+    display.writeGrayscalePlaneStrip(FreeInkDisplay::GRAY_PLANE_MSB, msb.data() + y * 50, y, 100);
+  }
+  assert(plane(bus, 0x24) == lsb && plane(bus, 0x26) == msb);
+  bus.clear();
+  display.displayGrayBufferAsync();
+  assert(bus.writes.size() == 10 && bus.waits == 0 && display.isRefreshPending());
+  expectGraySequence(bus, 0);
+  bus.busy = true;  // the panel raises BUSY for the waveform
+  assert(display.refreshBusy());
+  display.waitRefreshComplete();
+  assert(bus.waits == 1 && bus.writes.size() == 10 && !display.isRefreshPending());
+  assert(!bus.busy && !display.refreshBusy());
+  assert(display._grayscaleMode == GrayscaleMode::Overlay && drv._needsGrayClear);
+
+  // The next B/W paint: re-init (SWRESET keeps RAM), then HALF.
+  bus.clear();
+  display.displayBuffer(FreeInkDisplay::FAST_REFRESH);
+  assert(is(bus.writes[0], 0x12, {}) && count(bus, 0x12) == 1 && bus.resets == 0);
+  expectTail(bus, {0x40, 0x00}, 0xD7, 0x6E);
+
+  // A blocking call drains a pending grey refresh first; the deep sleep after
+  // it is the bare 0x10 01 (0xCF powered the rails down, no plane sync).
+  assert(display.displayGrayscaleBase(GrayscaleMode::Absolute));
+  display.copyGrayscaleBuffers(lsb.data(), msb.data());
+  display.displayGrayBufferAsync();
+  bus.clear();
+  display.deepSleep();
+  assert(bus.waits == 1 && bus.writes.size() == 1 && is(bus.writes[0], 0x10, {0x01}));
+  assert(!display.isRefreshPending());
+
+  // Next boot: the host knows grey is on the glass and asks for the clean
+  // first paint. RES# + one init, then HALF.
+  display.beginFromDeepSleep();
+  display.requestResync();
+  bus.clear();
+  display.displayBuffer(FreeInkDisplay::FAST_REFRESH);
+  assert(bus.resets == 1 && count(bus, 0x12) == 1);
+  expectTail(bus, {0x40, 0x00}, 0xD7, 0x6E);
+
+  // A pass cancelled by a deep sleep after half its strips: the sleep writes
+  // both planes from the shown frame (B/W still on the glass), so the next
+  // boot's first FAST, with no requestResync(), compares against that frame.
+  display.displayBuffer(FreeInkDisplay::FAST_REFRESH);
+  assert(display.displayGrayscaleBase(GrayscaleMode::Absolute));
+  for (uint16_t y = 0; y < 150; y += 50) {
+    display.writeGrayscalePlaneStrip(FreeInkDisplay::GRAY_PLANE_LSB, lsb.data() + y * 50, y, 50);
+    display.writeGrayscalePlaneStrip(FreeInkDisplay::GRAY_PLANE_MSB, msb.data() + y * 50, y, 50);
+  }
+  bus.clear();
+  display.deepSleep();
+  {
+#ifdef EINK_DISPLAY_SINGLE_BUFFER_MODE
+    const uint8_t* shown = display.frameBuffer;
+#else
+    const uint8_t* shown = display.frameBufferActive;
+#endif
+    const Bytes frame(shown, shown + 15000);
+    assert(bus.writes.size() == 13 && is(bus.writes[5], 0x26, frame) && is(bus.writes[11], 0x24, frame));
+    assert(is(bus.writes.back(), 0x10, {0x01}) && count(bus, 0x22) == 0);
+  }
+  // A new boot: the driver's grey state does not survive the MCU's deep sleep.
+  assert(!drv._grayRegisters);
+  drv._needsGrayClear = false;
+  display.beginFromDeepSleep();
+  bus.clear();
+  display.displayBuffer(FreeInkDisplay::FAST_REFRESH);
+  assert(is(bus.writes[find(bus, 0x20) - 1], 0x22, {0xFC}));
+
+  // An incomplete upload (MSB missing) is never activated; the next paint is
+  // still promoted, and needs no re-init (no grey register was written).
+  assert(display.displayGrayscaleBase(GrayscaleMode::Absolute));
+  display.copyGrayscaleLsbBuffers(lsb.data());
+  bus.clear();
+  display.displayGrayBufferAsync();
+  assert(bus.writes.empty() && !display.isRefreshPending());
+  display.displayBuffer(FreeInkDisplay::FAST_REFRESH);
+  assert(count(bus, 0x12) == 0 && count(bus, 0xCF) == 0);
+  expectTail(bus, {0x40, 0x00}, 0xD7, 0x6E);
+  display.releaseBuffers();
+
+  // A driver without displayGrayStart(): displayGrayBufferAsync() is the
+  // blocking displayGrayBuffer(), and nothing is left pending.
+  struct BlockingAbsolute : PanelDriver {
+    int grays = 0;
+    bool factory = false;
+    uint32_t spiHz() const override { return 0; }
+    BusyPolarity busyPolarity() const override { return BusyPolarity::ActiveHigh; }
+    PanelGeometry geometry() const override { return {400, 300, 50, 15000}; }
+    void begin(EpdBus&) override {}
+    void deepSleep(EpdBus&) override {}
+    void display(EpdBus&, const uint8_t*, const uint8_t*, RefreshMode, bool) override {}
+    GrayscaleCapabilities grayscaleCapabilities(GrayscaleMode mode) const override {
+      if (mode != GrayscaleMode::Absolute) return {};
+      return {GrayscaleEncoding::AbsolutePlanes, GrayscaleBase::Combined, true, false, false};
+    }
+    void beginGrayscale(EpdBus&, const uint8_t*, GrayscaleMode, RefreshMode, bool) override {}
+    void displayGray(EpdBus&, const uint8_t*, bool, const unsigned char* lut, bool factoryMode) override {
+      ++grays;
+      factory = factoryMode && lut == nullptr;
+    }
+  } blocking;
+  FreeInkDisplay other(1, 2, 3, 4, 5, 6);
+  other._driver = &blocking;
+  const Bytes big(48000, 0);  // covers the facade's default geometry before begin()
+  assert(other.displayGrayscaleBase(GrayscaleMode::Absolute));
+  other.copyGrayscaleBuffers(big.data(), big.data());
+  other.displayGrayBufferAsync();
+  assert(blocking.grays == 1 && blocking.factory && !other.isRefreshPending());
+  other._bus.busy = true;
+  assert(!other.refreshBusy());  // nothing pending: BUSY alone is not "busy"
+}
+
 int main() {
   Ssd1683Driver d;
   const Bytes fb(15000, 0x5A), prev(15000, 0xC3);
@@ -60,7 +231,6 @@ int main() {
   assert(d.busyPolarity() == BusyPolarity::ActiveHigh);
   assert(d.supportsAsyncDisplay());
   assert(!d.grayscaleCapabilities(GrayscaleMode::Overlay).supported());
-  assert(!d.grayscaleCapabilities(GrayscaleMode::Absolute).supported());
 
   // begin: RES#, SWRESET + wait, MUX, border, temp sensor, full-screen RAM area.
   EpdBus bus;
@@ -476,11 +646,267 @@ int main() {
     }
   }
 
-  // mirrorY sets the TB bit in the scan byte.
+  // ---- Four-tone grayscale (GrayscaleMode::Absolute) ----------------------
+  {
+    // The table: 227 waveform bytes, then 0x3F, 0x03, 0x04 x3, 0x2C.
+    static_assert(sizeof(lut_ssd1683_gray4) == 233, "233-byte table");
+    assert(Bytes(lut_ssd1683_gray4, lut_ssd1683_gray4 + 7) == Bytes({0x01, 0x0A, 0x1B, 0x0F, 0x03, 0x01, 0x01}));
+    assert(Bytes(lut_ssd1683_gray4 + 224, lut_ssd1683_gray4 + 233) ==
+           Bytes({0x02, 0x00, 0x00, 0x07, 0x17, 0x41, 0xA8, 0x32, 0x30}));
+
+    // Descriptor: Absolute only, planes or strips, one combined activation,
+    // no overlap with a B/W waveform.
+    Ssd1683Driver g;
+    const GrayscaleCapabilities abs = g.grayscaleCapabilities(GrayscaleMode::Absolute);
+    assert(abs.supported() && abs.encoding == GrayscaleEncoding::AbsolutePlanes);
+    assert(abs.base == GrayscaleBase::Combined && abs.stripUploads && !abs.asyncBase && !abs.stagingWhileBusy);
+    assert(!g.grayscaleCapabilities(GrayscaleMode::Overlay).supported());
+    assert(!g.grayscaleCapabilities(GrayscaleMode::Direct).supported());
+    // A board config without the table, or with the flag off, advertises nothing.
+    Ssd1683Config noTable = ssd1683DefaultConfig();
+    noTable.grayLut = nullptr;
+    Ssd1683Config noFlag = ssd1683DefaultConfig();
+    noFlag.absoluteGrayscale = false;
+    assert(!Ssd1683Driver(noTable).grayscaleCapabilities(GrayscaleMode::Absolute).supported());
+    assert(!Ssd1683Driver(noFlag).grayscaleCapabilities(GrayscaleMode::Absolute).supported());
+
+    const Bytes lsb = pattern(1), msb = pattern(2), shown(15000, 0x3C);
+
+    // From full planes, after a FAST left the rails up and the planes
+    // differing: beginGrayscale() powers down (no plane sync) and paints
+    // nothing; the planes go to 0x24 / 0x26 as given; then the grey sequence.
+    g.begin(bus);
+    g.display(bus, fb.data(), nullptr, RefreshMode::Fast, false);  // promoted to FULL
+    g.display(bus, fb.data(), nullptr, RefreshMode::Fast, false);
+    assert(g._isScreenOn && g._planesDiffer);
+    bus.clear();
+    g.beginGrayscale(bus, fb.data(), GrayscaleMode::Absolute, RefreshMode::Half, false);
+    assert(bus.writes.size() == 2 && is(bus.writes[0], 0x22, {0x83}) && is(bus.writes[1], 0x20, {}));
+    assert(bus.waits == 1 && !g._planesDiffer && g._grayPass);
+    bus.clear();
+    g.copyGrayscaleLsb(bus, lsb.data());
+    g.copyGrayscaleMsb(bus, msb.data());
+    assert(find(bus, 0x20) < 0);
+    g.displayGray(bus, fb.data(), false, nullptr, true);
+    assert(bus.writes.size() == 22);
+    expectFullScreenArea(bus, 0);
+    assert(is(bus.writes[5], 0x24, lsb));
+    expectFullScreenArea(bus, 6);
+    assert(is(bus.writes[11], 0x26, msb));
+    expectGraySequence(bus, 12);
+    assert(bus.waits == 1 && bus.resets == 0);
+    assert(!g._isScreenOn && !g._grayPass && g._grayRegisters && g._needsGrayClear && !g._planesDiffer);
+    const std::vector<Write> fullPassTail(bus.writes.begin() + 12, bus.writes.end());
+
+    // From strips: each strip in its own RAM window, the same plane bytes and
+    // the same grey sequence. Rails already down: beginGrayscale() sends nothing.
+    Ssd1683Driver s;
+    s.begin(bus);
+    s.display(bus, fb.data(), nullptr, RefreshMode::Half, false);
+    bus.clear();
+    s.beginGrayscale(bus, fb.data(), GrayscaleMode::Absolute, RefreshMode::Half, false);
+    assert(bus.writes.empty() && bus.waits == 0);
+    for (uint16_t y = 0; y < 300; y += 60) {
+      s.writeGrayscalePlaneStrip(bus, GrayPlane::Lsb, lsb.data() + y * 50, y, 60);
+      s.writeGrayscalePlaneStrip(bus, GrayPlane::Msb, msb.data() + y * 50, y, 60);
+    }
+    assert(count(bus, 0x24) == 5 && count(bus, 0x26) == 5);
+    assert(is(bus.writes[2], 0x45, {0, 0, 59, 0}) && is(bus.writes[4], 0x4F, {0, 0}));
+    // The fifth LSB strip (rows 240..299): six writes per strip, two per step.
+    assert(is(bus.writes[48], 0x11, {0x03}) && is(bus.writes[49], 0x44, {0, 49}));
+    assert(is(bus.writes[50], 0x45, {240, 0, 0x2B, 0x01}) && is(bus.writes[52], 0x4F, {240, 0}));
+    assert(is(bus.writes[53], 0x24, Bytes(lsb.begin() + 240 * 50, lsb.end())));
+    assert(plane(bus, 0x24) == lsb && plane(bus, 0x26) == msb);
+    const size_t uploads = bus.writes.size();
+    s.displayGray(bus, fb.data(), false, nullptr, true);
+    assert(std::vector<Write>(bus.writes.begin() + uploads, bus.writes.end()).size() == fullPassTail.size());
+    for (size_t i = 0; i < fullPassTail.size(); ++i)
+      assert(is(bus.writes[uploads + i], fullPassTail[i].command, fullPassTail[i].bytes));
+
+    // No open pass: uploads send nothing, and displayGray() is the PanelDriver
+    // fallback, a B/W refresh (here promoted to HALF: grey is on the glass).
+    bus.clear();
+    s.copyGrayscaleLsb(bus, lsb.data());
+    s.writeGrayscalePlaneStrip(bus, GrayPlane::Msb, msb.data(), 0, 10);
+    assert(bus.writes.empty());
+    s.displayGray(bus, fb.data(), false, nullptr, true);
+    assert(count(bus, 0xCF) == 0 && count(bus, 0x32) == 0);
+    expectTail(bus, {0x40, 0x00}, 0xD7, 0x6E);
+    // Out-of-range strips are dropped too.
+    s.beginGrayscale(bus, fb.data(), GrayscaleMode::Absolute, RefreshMode::Half, false);
+    bus.clear();
+    s.writeGrayscalePlaneStrip(bus, GrayPlane::Lsb, lsb.data(), 290, 20);
+    s.writeGrayscalePlaneStrip(bus, GrayPlane::Lsb, nullptr, 0, 10);
+    s.writeGrayscalePlaneStrip(bus, GrayPlane::Lsb, lsb.data(), 0, 0);
+    assert(bus.writes.empty());
+
+    // The next FAST after a grey refresh: SWRESET + init (RAM kept, no RES#),
+    // then HALF with both planes written. The one after is a FAST again.
+    bus.clear();
+    g.display(bus, fb.data(), nullptr, RefreshMode::Fast, false);
+    assert(bus.writes.size() == 20 && bus.resets == 0 && count(bus, 0x12) == 1);
+    assert(is(bus.writes[0], 0x12, {}) && is(bus.writes[1], 0x01, {0x2B, 0x01, 0x00}));
+    assert(is(bus.writes[2], 0x3C, {0x01}) && is(bus.writes[3], 0x18, {0x80}));
+    expectFullScreenArea(bus, 4);
+    expectFullScreenArea(bus, 9);
+    assert(is(bus.writes[14], 0x24, fb) && is(bus.writes[15], 0x26, fb));
+    expectTail(bus, {0x40, 0x00}, 0xD7, 0x6E);
+    assert(bus.waits == 2 && !g._needsGrayClear && !g._grayRegisters && !g._planesDiffer);
+    bus.clear();
+    g.display(bus, fb.data(), nullptr, RefreshMode::Fast, false);
+    assert(count(bus, 0x12) == 0 && is(bus.writes[find(bus, 0x20) - 1], 0x22, {0xFC}));
+
+    // A FULL asked for after grey stays FULL (both planes, re-init first).
+    auto grayPass = [&](Ssd1683Driver& drv) {
+      drv.beginGrayscale(bus, fb.data(), GrayscaleMode::Absolute, RefreshMode::Half, false);
+      drv.copyGrayscaleLsb(bus, lsb.data());
+      drv.copyGrayscaleMsb(bus, msb.data());
+      drv.displayGray(bus, fb.data(), false, nullptr, true);
+    };
+    grayPass(g);
+    bus.clear();
+    g.display(bus, fb.data(), nullptr, RefreshMode::Full, false);
+    assert(count(bus, 0x12) == 1 && is(bus.writes[14], 0x24, fb) && is(bus.writes[15], 0x26, fb));
+    expectTail(bus, {0x40, 0x00}, 0xF7, -1);
+
+    // A window after grey: the whole frame as HALF.
+    grayPass(g);
+    bus.clear();
+    g.displayWindow(bus, framed.data(), nullptr, 8, 10, 16, 20, false);
+    assert(count(bus, 0x12) == 1 && count(bus, 0x24) == 1 && is(bus.writes[find(bus, 0x24)], 0x24, framed));
+    assert(is(bus.writes[find(bus, 0x26)], 0x26, framed));
+    expectTail(bus, {0x40, 0x00}, 0xD7, 0x6E);
+
+    // An async B/W paint after grey is promoted the same way.
+    grayPass(g);
+    bus.clear();
+    assert(g.displayStart(bus, fb.data(), nullptr, RefreshMode::Fast, false));
+    assert(count(bus, 0x12) == 1 && is(bus.writes[bus.writes.size() - 2], 0x22, {0xD7}));
+    g.displayFinish(bus, fb.data());
+    assert(!g._planesDiffer);
+
+    // Deep sleep after grey, even with partials before the pass: no plane
+    // sync, no power-down (0xCF already powered down), the bare 0x10 01.
+    g.display(bus, fb.data(), nullptr, RefreshMode::Fast, false);
+    assert(g._planesDiffer);
+    grayPass(g);
+    bus.clear();
+    g.deepSleepWithFrame(bus, shown.data());
+    assert(bus.writes.size() == 1 && is(bus.writes[0], 0x10, {0x01}) && bus.waits == 0);
+    // A paint in the same boot: RES# + one init, promoted to FULL (begin's
+    // promotion wins over HALF: both clear grey).
+    bus.clear();
+    g.display(bus, fb.data(), nullptr, RefreshMode::Fast, false);
+    assert(bus.resets == 1 && count(bus, 0x12) == 1);
+    expectTail(bus, {0x40, 0x00}, 0xF7, -1);
+    assert(!g._needsGrayClear);
+
+    // Next boot (a fresh driver): without requestResync() the first paint is a
+    // differential, which leaves grey behind on the board; with it, HALF.
+    Ssd1683Driver noHint;
+    noHint.beginFromDeepSleep(bus);
+    bus.clear();
+    noHint.display(bus, fb.data(), nullptr, RefreshMode::Fast, false);
+    assert(is(bus.writes[find(bus, 0x20) - 1], 0x22, {0xFC}));
+    Ssd1683Driver hinted;
+    hinted.beginFromDeepSleep(bus);
+    hinted.requestResync(1);
+    bus.clear();
+    hinted.display(bus, fb.data(), nullptr, RefreshMode::Fast, false);
+    assert(bus.resets == 1 && count(bus, 0x12) == 1);
+    assert(count(bus, 0x24) == 1 && count(bus, 0x26) == 1);
+    expectTail(bus, {0x40, 0x00}, 0xD7, 0x6E);
+
+    // requestResync() with no grey registers written: HALF, no extra init.
+    hinted.display(bus, fb.data(), nullptr, RefreshMode::Fast, false);
+    hinted.requestResync(1);
+    bus.clear();
+    hinted.display(bus, fb.data(), nullptr, RefreshMode::Fast, false);
+    assert(count(bus, 0x12) == 0);
+    expectTail(bus, {0x40, 0x00}, 0xD7, 0x6E);
+    // ... and it keeps the plane sync a FAST asked for: FAST (rails up), then
+    // requestResync(), then a deep sleep still writes both planes first.
+    hinted.display(bus, fb.data(), nullptr, RefreshMode::Fast, false);  // the promoted HALF
+    hinted.display(bus, fb.data(), nullptr, RefreshMode::Fast, false);
+    assert(hinted._planesDiffer && hinted._isScreenOn);
+    hinted.requestResync(1);
+    bus.clear();
+    hinted.deepSleepWithFrame(bus, shown.data());
+    assert(bus.writes.size() == 15 && is(bus.writes[5], 0x26, shown) && is(bus.writes[11], 0x24, shown));
+    assert(is(bus.writes[12], 0x22, {0x83}) && is(bus.writes[14], 0x10, {0x01}));
+
+    // Driver level: a pass opened and part-uploaded, then a deep sleep. Both
+    // planes from the shown frame, no power-down (rails already down); the
+    // pass is closed, so the rows it had cannot be activated after the wake.
+    // Without a frame there is nothing to sync: the bare 0x10 01.
+    {
+      Ssd1683Driver c;
+      c.begin(bus);
+      c.display(bus, fb.data(), nullptr, RefreshMode::Half, false);
+      c.beginGrayscale(bus, fb.data(), GrayscaleMode::Absolute, RefreshMode::Half, false);
+      c.writeGrayscalePlaneStrip(bus, GrayPlane::Lsb, lsb.data(), 0, 150);
+      c.writeGrayscalePlaneStrip(bus, GrayPlane::Msb, msb.data(), 0, 150);
+      bus.clear();
+      c.deepSleepWithFrame(bus, shown.data());
+      assert(bus.writes.size() == 13 && is(bus.writes[5], 0x26, shown) && is(bus.writes[11], 0x24, shown));
+      assert(is(bus.writes[12], 0x10, {0x01}) && !c._grayPass);
+      bus.clear();
+      c.writeGrayscalePlaneStrip(bus, GrayPlane::Lsb, lsb.data() + 150 * 50, 150, 150);
+      c.displayGray(bus, fb.data(), false, nullptr, true);
+      assert(count(bus, 0x24) == 1 && bus.writes[find(bus, 0x24)].bytes.size() == 15000);  // the fallback's frame
+      assert(count(bus, 0xCF) == 0);
+      c.beginGrayscale(bus, fb.data(), GrayscaleMode::Absolute, RefreshMode::Half, false);
+      c.copyGrayscaleLsb(bus, lsb.data());
+      bus.clear();
+      c.deepSleep(bus);
+      assert(bus.writes.size() == 1 && is(bus.writes[0], 0x10, {0x01}));
+    }
+
+    // Async grey: the start sends the sequence and does not wait; the finish
+    // waits once and sends nothing.
+    Ssd1683Driver a;
+    a.begin(bus);
+    a.display(bus, fb.data(), nullptr, RefreshMode::Half, false);
+    a.beginGrayscale(bus, fb.data(), GrayscaleMode::Absolute, RefreshMode::Half, false);
+    a.copyGrayscaleLsb(bus, lsb.data());
+    a.copyGrayscaleMsb(bus, msb.data());
+    bus.clear();
+    assert(a.displayGrayStart(bus, fb.data(), false));
+    assert(bus.writes.size() == 10 && bus.waits == 0);
+    expectGraySequence(bus, 0);
+    a.displayFinish(bus, fb.data());
+    assert(bus.writes.size() == 10 && bus.waits == 1 && a._needsGrayClear);
+    // No open pass: the blocking fallback, nothing deferred.
+    bus.clear();
+    assert(!a.displayGrayStart(bus, fb.data(), false));
+    assert(count(bus, 0xCF) == 0 && bus.waits >= 1);
+
+    // Lazy wake: opening a pass wakes the controller first (RES# + init).
+    Ssd1683Driver lazyGray;
+    lazyGray.beginFromDeepSleep(bus);
+    bus.clear();
+    lazyGray.beginGrayscale(bus, fb.data(), GrayscaleMode::Absolute, RefreshMode::Half, false);
+    assert(bus.resets == 1 && bus.writes.size() == 9 && is(bus.writes[0], 0x12, {}) && lazyGray._grayPass);
+  }
+
+  testFacadeGray();
+
+  // mirrorY sets the TB bit in the scan byte, and the re-init after a grey
+  // refresh keeps it. The grey pass itself does not touch 0x01.
   BoardConfig::ACTIVE.orientation.mirrorY = true;
   Ssd1683Driver flipped;
   bus.clear();
   flipped.begin(bus);
+  assert(is(bus.writes[1], 0x01, {0x2B, 0x01, 0x01}));
+  flipped.display(bus, fb.data(), nullptr, RefreshMode::Half, false);
+  flipped.beginGrayscale(bus, fb.data(), GrayscaleMode::Absolute, RefreshMode::Half, false);
+  bus.clear();
+  flipped.copyGrayscaleLsb(bus, fb.data());
+  flipped.copyGrayscaleMsb(bus, fb.data());
+  flipped.displayGray(bus, fb.data(), false, nullptr, true);
+  assert(count(bus, 0x01) == 0);
+  bus.clear();
+  flipped.display(bus, fb.data(), nullptr, RefreshMode::Fast, false);
   assert(is(bus.writes[1], 0x01, {0x2B, 0x01, 0x01}));
   BoardConfig::ACTIVE.orientation.mirrorY = false;
 

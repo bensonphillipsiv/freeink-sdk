@@ -72,8 +72,8 @@ python3 libs/display/FreeInkDisplay/test/host/run_uc8253_power.py
 python3 libs/display/FreeInkDisplay/test/host/run_ssd1683.py
 ```
 
-These compile production drivers against recording buses. The Pro suite also
-compiles the facade in single- and dual-buffer modes. The checks cover transfer
+These compile production drivers against recording buses. The Pro and SSD1683
+suites also compile the facade in single- and dual-buffer modes. The checks cover transfer
 sequences, grayscale uploads, refresh lifecycle, and power-state behavior for
 the drivers included in each harness.
 

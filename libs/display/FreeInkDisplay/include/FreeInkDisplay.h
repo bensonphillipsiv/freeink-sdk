@@ -273,11 +273,20 @@ class FreeInkDisplay {
   // EXPERIMENTAL: Windowed update - display only a rectangular region
   void displayWindow(uint16_t x, uint16_t y, uint16_t w, uint16_t h, bool turnOffScreen = false);
   void displayGrayBuffer(bool turnOffScreen = false, const unsigned char* lut = nullptr, bool factoryMode = false);
+  // displayGrayBuffer() for an Absolute or Direct pass that returns once the
+  // waveform has started, on drivers that can start one (SSD1683, whose grey
+  // refresh takes about 5.4 s); poll refreshBusy(), and waitRefreshComplete()
+  // or any blocking display call finishes it. Until then, the contract of
+  // displayBufferAsyncNoShadow(): leave the framebuffer as it is. Other drivers,
+  // and an Overlay pass, block exactly as displayGrayBuffer(turnOffScreen).
+  void displayGrayBufferAsync(bool turnOffScreen = false);
   void displayGrayCalibration(uint16_t customX, uint16_t customY, uint16_t customW, uint16_t customH);
 
   void refreshDisplay(RefreshMode mode = FAST_REFRESH, bool turnOffScreen = false);
 
-  // Hint the X3 policy to run a one-shot full resync on next update.
+  // Ask the driver for a one-shot clean refresh on the next update (X3: a full
+  // resync; SSD1677, SSD1683: the next B/W refresh after grayscale is
+  // promoted to a non-differential one, e.g. after a wake with grey on the glass).
   void requestResync(uint8_t settlePasses = 0);
   void skipInitialResync();
   void beginDisplayWork();
@@ -418,6 +427,8 @@ class FreeInkDisplay {
   // Shared body of displayBufferAsync() / triggerDisplayAsync(): fire the
   // update and return while the waveform runs (_asyncPending set).
   void displayAsyncImpl(RefreshMode mode, bool turnOffScreen, bool noShadow = false);
+  // Shared body of displayGrayBuffer() / displayGrayBufferAsync().
+  void displayGrayImpl(bool turnOffScreen, const unsigned char* lut, bool factoryMode, bool async);
   // One framebuffer-sized heap block (runtime panel's bufferSize, not
   // MAX_BUFFER_SIZE): PSRAM-first where available. Valid only after begin()
   // has seeded geometry / panel selection is final.

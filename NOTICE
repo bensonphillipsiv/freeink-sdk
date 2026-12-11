@@ -38,3 +38,11 @@ its terms:
     LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
     OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
     SOFTWARE.
+
+-----------------------------------------------------------------------------
+
+The SSD1683 four-tone grayscale waveform in
+libs/display/FreeInkDisplay/src/lut/Ssd1683Luts.h is taken from Waveshare's
+e-Paper library (Arduino/epd4in2_V2, LUT_ALL), Copyright (C) Waveshare, under
+the permission notice reproduced in that file. The same bytes are in
+Adafruit_EPD (ThinkInk_420_Grayscale4_MFGN.h, MIT License).

@@ -17,7 +17,7 @@ for each FreeInk target.
 | M5Paper v1.1 | IT8951E + ED047TC1 | M5Paper hardware and IT8951 firmware/protocol | [GxEPD2 IT8951 drivers](https://github.com/ZinggJM/GxEPD2/tree/master/src/it8951) | Protocol reference only: GxEPD2 lists other IT8951 panel/HAT combinations. VCOM, geometry, rotation, and waveform availability come from the attached controller. |
 | LilyGo T5 S3 | Raw-parallel ED047TC1 via LovyanGFX | LilyGo hardware and LovyanGFX `Panel_EPD` | None directly applicable | There is no on-glass SPI controller to compare with GxEPD2's panel drivers. |
 | M5Stack PaperColor | ED2208 / optional M5GFX backend | M5Stack vendor libraries and measured interrupted-refresh behavior | None in GxEPD2 | Six-color full-refresh operation is outside GxEPD2's matching controller set. |
-| Glyph v1 | SSD1683, GDEY042T81, 400×300 | [GxEPD2 GDEY042T81 driver](https://github.com/ZinggJM/GxEPD2/blob/master/src/gdey/GxEPD2_420_GDEY042T81.cpp) (`GxEPD2_420_GDEY042T81`, ZinggJM), validated on glass by the Glyph hwtest | Good Display GDEY042T81 datasheet | Exact controller and glass. Sequences follow GxEPD2; OTP waveforms only, no custom LUT. See [SSD1683 / GDEY042T81](#ssd1683--gdey042t81). |
+| Glyph v1 | SSD1683, GDEY042T81, 400×300 | [GxEPD2 GDEY042T81 driver](https://github.com/ZinggJM/GxEPD2/blob/master/src/gdey/GxEPD2_420_GDEY042T81.cpp) (`GxEPD2_420_GDEY042T81`, ZinggJM), validated on glass by the Glyph hwtest | Good Display GDEY042T81 datasheet | Exact controller and glass. B/W sequences follow GxEPD2 and use the OTP waveforms. The four-tone grayscale table and its sequence come from Waveshare's `epd4in2_V2` and Adafruit_EPD's `ThinkInk_420_Grayscale4_MFGN` (identical bytes). See [SSD1683 / GDEY042T81](#ssd1683--gdey042t81). |
 
 ## SSD1683 / GDEY042T81
 
@@ -30,13 +30,15 @@ supply its own `Ssd1683Config` with `-DFREEINK_SSD1683_CONFIG=yourConfig`.
 | FULL | `0x21 40 00`, `0x22 F7`, `0x20` | OTP full waveform with temperature load. RED bypassed, so not differential. Powers down after. |
 | HALF (warm) | `0x21 40 00`, `0x1A 6E`, `0x22 D7`, `0x20` | Forced temperature selects the shorter OTP waveform. `0x6E` is GxEPD2's 2024-panel value, noted there as ok for 2023 panels. Powers down after. |
 | FAST | `0x21 00 00`, `0x22 FC`, `0x20` | OTP differential against RED (the previous frame). Rails stay up. Single-buffer mode then re-seeds `0x26` alone from the shown frame; when asked to power off it instead writes both planes from that frame (`0x26`, then `0x24`) and sends `0x22 83`, `0x20`. See [RAM plane sync before power-down](glyph-v1-support.md#ram-plane-sync-before-power-down). |
-| Deep sleep | After a single-buffer FAST not yet powered off: `0x26`, `0x24` (both planes from the frame `deepSleepWithFrame()` passes), `0x22 83`, `0x20`, `0x10 01`. Otherwise `0x22 83`, `0x20` if still powered, then `0x10 01`; after a FULL or HALF the bare `0x10 01` | Plane sync: see [RAM plane sync before power-down](glyph-v1-support.md#ram-plane-sync-before-power-down); without a frame (`deepSleep(bus)`) the planes are not synced. Mode 1 retains RAM; only RES# wakes it. `skipInitialResync()` and `beginFromDeepSleep()` rely on this. Sends nothing while the controller is already asleep. |
+| Grey (Absolute) | Planes: LSB to `0x24`, MSB to `0x26`, unchanged. Then `0x21 00 00`, `0x3C 03`, `0x0C 8B 9C A4 0F`, `0x32` (227 bytes), `0x3F 07`, `0x03 17`, `0x04 41 A8 32`, `0x2C 30`, `0x22 CF`, `0x20` | Table in `src/lut/Ssd1683Luts.h` (Waveshare `epd4in2_V2` `LUT_ALL`; same bytes in Adafruit_EPD). If a FAST left the rails up, `0x22 83` before the planes. `0xCF` runs mode 2 from the loaded table and powers down after; about 5.4 s on Glyph v1. The next B/W refresh re-inits (SWRESET, B/W registers) and promotes FAST or a window to HALF. See [Four-tone grayscale](glyph-v1-support.md#four-tone-grayscale). |
+| Deep sleep | After a single-buffer FAST not yet powered off: `0x26`, `0x24` (both planes from the frame `deepSleepWithFrame()` passes), `0x22 83`, `0x20`, `0x10 01`. Otherwise `0x22 83`, `0x20` if still powered, then `0x10 01`; after a FULL, HALF or grey refresh the bare `0x10 01` | Plane sync: see [RAM plane sync before power-down](glyph-v1-support.md#ram-plane-sync-before-power-down); without a frame (`deepSleep(bus)`) the planes are not synced. Mode 1 retains RAM; only RES# wakes it. `skipInitialResync()` and `beginFromDeepSleep()` rely on this. Sends nothing while the controller is already asleep. |
 
 BUSY is active high. The first paint after `begin()` promotes FAST to FULL,
 because a differential cannot clear whatever is on the glass at boot;
 `skipInitialResync()` waives that when the host knows the glass still shows the
-frame held in controller RAM. No grayscale LUT is characterised for this glass,
-so `grayscaleCapabilities()` advertises nothing.
+frame held in controller RAM. `grayscaleCapabilities()` advertises Absolute
+only, and only when the config carries the grey table (`grayLut`); a board config
+without it advertises nothing.
 
 `beginFromDeepSleep()` is the wake path: it touches nothing, and RES# + init run
 just before the first command (a refresh, a window, a RED seed), so the first

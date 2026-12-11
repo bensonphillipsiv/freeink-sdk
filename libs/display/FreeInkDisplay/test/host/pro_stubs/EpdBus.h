@@ -12,6 +12,7 @@ class EpdBus {
   bool transaction=false;
   unsigned waits=0;
   unsigned resets=0;
+  bool busy=false;  // a test raises it to stand for a running waveform
   void clear() { assert(!transaction); writes.clear(); waits=0; resets=0; }
   void begin(const EpdPins&, uint32_t, BusyPolarity, int8_t=-1, int8_t=-1) {}
   void cmd(uint8_t c) { assert(!transaction); writes.push_back({c,{}}); }
@@ -32,8 +33,8 @@ class EpdBus {
   void cmdData(uint8_t c, const uint8_t* p, uint16_t n) { cmd(c); data(p,n); }
   void reset(uint16_t=0) { ++resets; }
   void waitBusy(const char* =nullptr) { assert(!transaction); ++waits; }
-  void waitRefreshComplete(const char* =nullptr) { assert(!transaction); ++waits; }
-  bool isBusy() const { return false; }
+  void waitRefreshComplete(const char* =nullptr) { assert(!transaction); ++waits; busy=false; }
+  bool isBusy() const { return busy; }
   EpdPins pins() const { return {}; }
   void setBusyWaitHooks(void (*)(), void (*)()) {}
   void setBusyWaitSliceHook(bool (*)(int8_t,uint8_t)) {}

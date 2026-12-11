@@ -197,6 +197,15 @@ class PanelDriver {
     (void)factoryMode;
     display(bus, fb, nullptr, RefreshMode::Fast, turnOff);
   }
+  // The Absolute/Direct activation (displayGray(bus, fb, turnOff, nullptr,
+  // true)) split like displayStart(): returns true while the waveform runs, and
+  // displayFinish() must then wait it out; the frame the facade passes it then
+  // is not the grey picture and must not be used. The default runs that blocking
+  // displayGray() and returns false, so only drivers that override it defer.
+  virtual bool displayGrayStart(EpdBus& bus, const uint8_t* fb, bool turnOff) {
+    displayGray(bus, fb, turnOff, nullptr, true);
+    return false;
+  }
   // Diagnostic four-gray comparison. The full frame is first rendered with
   // the controller's flashing OTP waveform; `custom*` is then rebuilt with the
   // driver's non-flashing grayscale path. Default drivers keep the OTP frame.

@@ -5,11 +5,16 @@
 #include <cstring>
 #include <vector>
 
+#include "../lut/Ssd1683Luts.h"
+
 namespace freeink {
 namespace {
 
 // SSD1683 command set.
 constexpr uint8_t CMD_DRIVER_OUTPUT_CONTROL = 0x01;
+constexpr uint8_t CMD_GATE_VOLTAGE = 0x03;
+constexpr uint8_t CMD_SOURCE_VOLTAGE = 0x04;
+constexpr uint8_t CMD_SOFT_START = 0x0C;
 constexpr uint8_t CMD_DEEP_SLEEP = 0x10;
 constexpr uint8_t CMD_DATA_ENTRY_MODE = 0x11;
 constexpr uint8_t CMD_SOFT_RESET = 0x12;
@@ -20,6 +25,9 @@ constexpr uint8_t CMD_DISPLAY_UPDATE_CTRL1 = 0x21;
 constexpr uint8_t CMD_DISPLAY_UPDATE_CTRL2 = 0x22;
 constexpr uint8_t CMD_WRITE_RAM_BW = 0x24;
 constexpr uint8_t CMD_WRITE_RAM_RED = 0x26;
+constexpr uint8_t CMD_WRITE_VCOM = 0x2C;
+constexpr uint8_t CMD_WRITE_LUT = 0x32;
+constexpr uint8_t CMD_END_OPTION = 0x3F;
 constexpr uint8_t CMD_BORDER_WAVEFORM = 0x3C;
 constexpr uint8_t CMD_SET_RAM_X_RANGE = 0x44;
 constexpr uint8_t CMD_SET_RAM_Y_RANGE = 0x45;
@@ -31,6 +39,9 @@ constexpr uint8_t CTRL1_BYPASS_RED = 0x40;  // RED read as 0: non-differential
 constexpr uint8_t CTRL1_SINGLE_CHIP = 0x00;
 constexpr uint8_t CTRL2_POWER_OFF = 0x83;   // ANALOG_OFF | CLOCK_OFF
 constexpr uint8_t CTRL2_OFF_BITS = 0x03;    // a sequence with both ends powered down
+// Clock and analog on, display mode 2 from the LUT register (no temperature or
+// OTP waveform load), then analog and clock off.
+constexpr uint8_t CTRL2_GRAY = 0xCF;
 constexpr uint8_t DATA_ENTRY_XINC_YINC = 0x03;
 constexpr uint8_t TEMP_SENSOR_INTERNAL = 0x80;
 constexpr uint8_t SCAN_TB_FLIP = 0x01;      // OR into the scan byte for mirrorY
@@ -44,14 +55,24 @@ const Ssd1683Config& ssd1683DefaultConfig() {
   // FULL: 21=40 00, 22=F7, 20
   // HALF: 21=40 00, 1A=6E (2024 panel, ok for 2023), 22=D7, 20
   // PART: 21=00 00, 22=FC, 20
-  static const Ssd1683Config cfg = {
-      {0x2B, 0x01, 0x00},
-      0x01,
-      0x6E,
-      0xF7,
-      0xD7,
-      0xFC,
-  };
+  // GRAY (Waveshare epd4in2_V2, Adafruit ThinkInk_420_Grayscale4_MFGN):
+  //       3C=03, 0C=8B 9C A4 0F, the table in lut/Ssd1683Luts.h
+  static const Ssd1683Config cfg = [] {
+    Ssd1683Config c = {
+        {0x2B, 0x01, 0x00},
+        0x01,
+        0x6E,
+        0xF7,
+        0xD7,
+        0xFC,
+    };
+    c.absoluteGrayscale = true;
+    c.grayLut = lut_ssd1683_gray4;
+    c.borderWaveformGray = 0x03;
+    const uint8_t softStart[4] = {0x8B, 0x9C, 0xA4, 0x0F};
+    memcpy(c.softStartGray, softStart, sizeof(softStart));
+    return c;
+  }();
   return cfg;
 }
 
@@ -115,6 +136,7 @@ void Ssd1683Driver::initController(EpdBus& bus) {
   _pendingPowerOff = false;
   _pendingFrameSync = false;
   _panelAsleep = false;
+  _grayRegisters = false;
 }
 
 void Ssd1683Driver::setRamArea(EpdBus& bus, uint16_t x, uint16_t y, uint16_t w, uint16_t h) {
@@ -265,6 +287,17 @@ void Ssd1683Driver::displayImpl(EpdBus& bus, const uint8_t* fb, const uint8_t* p
     if (mode == RefreshMode::Fast) mode = RefreshMode::Full;
     _needsInitialFull = false;
   }
+  // Leaving grey (a grey refresh, a pass that was opened, or requestResync()).
+  // Measured on Glyph v1: a warm full (HALF) right after a grey refresh leaves
+  // no trace, with or without a re-init first, and a partial after it is clean;
+  // a partial with no full first, even after deep sleep + RES# + init, ghosts
+  // heavily. The re-init is the cheap, certain way back to the B/W registers.
+  if (_needsGrayClear) {
+    if (_grayRegisters) initController(bus);
+    if (mode == RefreshMode::Fast) mode = RefreshMode::Half;
+    _needsGrayClear = false;
+    _grayPass = false;
+  }
 
   setRamArea(bus, 0, 0, _w, _h);
   writeRam(bus, CMD_WRITE_RAM_BW, fb, _bufferSize);
@@ -302,6 +335,11 @@ void Ssd1683Driver::displayWindow(EpdBus& bus, const uint8_t* fb, const uint8_t*
 
   if (_needsInitialFull) {
     display(bus, fb, prev, RefreshMode::Full, turnOff);
+    return;
+  }
+  // A window cannot clear grey either: the whole frame, as HALF (displayImpl()).
+  if (_needsGrayClear) {
+    display(bus, fb, prev, RefreshMode::Half, turnOff);
     return;
   }
 
@@ -347,17 +385,143 @@ void Ssd1683Driver::seedPreviousFrame(EpdBus& bus, const uint8_t* buf) {
   writeRam(bus, CMD_WRITE_RAM_RED, buf, _bufferSize);
 }
 
+// ---- Four-tone grayscale (GrayscaleMode::Absolute) --------------------------
+// A pass: beginGrayscale(Absolute), both planes as complete buffers or strips,
+// then displayGray() or displayGrayStart(). The order of the board experiment
+// (and of Waveshare's and Adafruit's drivers) was registers, planes,
+// activation; here the planes come first, through the facade's upload calls,
+// and the registers follow in startGray(). The registers do not touch RAM.
+
+void Ssd1683Driver::beginGrayscale(EpdBus& bus, const uint8_t* fb, GrayscaleMode mode, RefreshMode fallback,
+                                   bool turnOff) {
+  if (!grayscaleCapabilities(mode).supported()) {
+    PanelDriver::beginGrayscale(bus, fb, mode, fallback, turnOff);
+    return;
+  }
+  ensureAwake(bus);
+  // Upload with the rails down, as on the board (every step there began with
+  // RES#): after a FAST, 0x24 and 0x26 may address swapped planes until a
+  // power-down (see syncPlanes()). The planes get no sync first; they are about
+  // to be overwritten, and the next B/W paint writes both of them again.
+  powerOffController(bus);
+  _pendingPowerOff = false;
+  _planesDiffer = false;
+  _needsGrayClear = true;
+  _grayPass = true;
+}
+
+void Ssd1683Driver::writeGrayPlane(EpdBus& bus, uint8_t ramCmd, const uint8_t* data, uint16_t y, uint16_t rows) {
+  if (!_grayPass || !data || rows == 0 || y >= _h || rows > _h - y) return;
+  ensureAwake(bus);
+  // No conversion: with LSB in 0x24 and MSB in 0x26 the controller's codes for
+  // this table are the SDK's Absolute encoding, black (0,0), dark (1,0), light
+  // (0,1), white (1,1), as the four-bar test on the Glyph v1 showed. RAM rows
+  // are not flipped for mirrorY: the gate scan (0x01 TB) flips them, as for B/W.
+  setRamArea(bus, 0, y, _w, rows);
+  writeRam(bus, ramCmd, data, static_cast<uint32_t>(rows) * _wb);
+}
+
+void Ssd1683Driver::copyGrayscaleLsb(EpdBus& bus, const uint8_t* lsb) {
+  writeGrayPlane(bus, CMD_WRITE_RAM_BW, lsb, 0, _h);
+}
+
+void Ssd1683Driver::copyGrayscaleMsb(EpdBus& bus, const uint8_t* msb) {
+  writeGrayPlane(bus, CMD_WRITE_RAM_RED, msb, 0, _h);
+}
+
+void Ssd1683Driver::writeGrayscalePlaneStrip(EpdBus& bus, GrayPlane plane, const uint8_t* rows, uint16_t yStart,
+                                             uint16_t numRows) {
+  writeGrayPlane(bus, plane == GrayPlane::Lsb ? CMD_WRITE_RAM_BW : CMD_WRITE_RAM_RED, rows, yStart, numRows);
+}
+
+void Ssd1683Driver::startGray(EpdBus& bus) {
+  ensureAwake(bus);
+  const uint8_t* lut = _cfg.grayLut;
+
+  // Not bypassing RED: the waveform reads both planes.
+  bus.cmd(CMD_DISPLAY_UPDATE_CTRL1);
+  bus.data(CTRL1_NORMAL);
+  bus.data(CTRL1_SINGLE_CHIP);
+  bus.cmd(CMD_BORDER_WAVEFORM);
+  bus.data(_cfg.borderWaveformGray);
+  bus.cmd(CMD_SOFT_START);
+  bus.data(_cfg.softStartGray, sizeof(_cfg.softStartGray));
+  bus.cmd(CMD_WRITE_LUT);
+  bus.data(lut, SSD1683_GRAY4_WAVEFORM_BYTES);
+  bus.cmd(CMD_END_OPTION);
+  bus.data(lut[SSD1683_GRAY4_END_OPTION]);
+  bus.cmd(CMD_GATE_VOLTAGE);
+  bus.data(lut[SSD1683_GRAY4_GATE_VOLTAGE]);
+  bus.cmd(CMD_SOURCE_VOLTAGE);
+  bus.data(lut + SSD1683_GRAY4_SOURCE_VOLTAGE, 3);
+  // On the board the table looked almost the same without this write; it is
+  // kept because the reference drivers send it.
+  bus.cmd(CMD_WRITE_VCOM);
+  bus.data(lut[SSD1683_GRAY4_VCOM]);
+
+  bus.cmd(CMD_DISPLAY_UPDATE_CTRL2);
+  bus.data(CTRL2_GRAY);
+  bus.cmd(CMD_MASTER_ACTIVATION);
+
+  // The rails have been down since beginGrayscale() (_isScreenOn false), and
+  // 0xCF powers them down again itself. No FAST ran since then, so the planes
+  // are not marked as differing (_planesDiffer false).
+  _grayPass = false;
+  _grayRegisters = true;
+  _needsGrayClear = true;
+  _pendingFrameSync = false;
+  _pendingPowerOff = false;
+}
+
+void Ssd1683Driver::displayGray(EpdBus& bus, const uint8_t* fb, bool turnOff, const unsigned char* lut,
+                                bool factoryMode) {
+  if (!_grayPass || !factoryMode || lut != nullptr) {
+    PanelDriver::displayGray(bus, fb, turnOff, lut, factoryMode);
+    return;
+  }
+  startGray(bus);
+  // About 5.4 s on the Glyph v1 at room temperature.
+  bus.waitRefreshComplete("gray");
+}
+
+bool Ssd1683Driver::displayGrayStart(EpdBus& bus, const uint8_t* fb, bool turnOff) {
+  if (!_grayPass) return PanelDriver::displayGrayStart(bus, fb, turnOff);
+  startGray(bus);
+  // displayFinish() waits; it has no re-seed or power-off to run after it.
+  return true;
+}
+
+void Ssd1683Driver::requestResync(uint8_t settlePasses) {
+  (void)settlePasses;
+  // _planesDiffer is left alone: without grey it still asks for the plane
+  // sync before the next power-down; with grey, beginGrayscale() and
+  // startGray() have already cleared it.
+  _needsGrayClear = true;
+  _grayPass = false;
+}
+
 void Ssd1683Driver::deepSleep(EpdBus& bus) { deepSleepWithFrame(bus, nullptr); }
 
 void Ssd1683Driver::deepSleepWithFrame(EpdBus& bus, const uint8_t* shownFrame) {
   // Already asleep: a second 0x10 would need RES# + init first, and deep sleep
   // from that state is what darkens the glass. Send nothing.
   if (_panelAsleep) return;
-  // After a single-buffer partial: both planes first (syncPlanes()). Without a
-  // frame they stay as they are, and the next wake's first partial may compare
-  // against an older frame.
-  if (_planesDiffer && shownFrame) syncPlanes(bus, shownFrame);
+  // Both planes from the shown frame first (syncPlanes()) when RAM does not
+  // hold it:
+  // - after a single-buffer partial (_planesDiffer), else the next wake's
+  //   first partial may compare against an older frame;
+  // - after a grey pass that was opened but never activated (grey rows in RAM,
+  //   no grey register written): the glass still shows that frame in B/W, so
+  //   a host has no reason to call requestResync() after the wake, and its
+  //   first partial would compare against the uploaded rows.
+  // After a grey refresh (_grayRegisters) neither applies: the planes hold the
+  // picture on the glass, the rails are already down, and this sends the bare
+  // 0x10 01. Without a frame nothing can be synced.
+  const bool unusedGrayRows = _needsGrayClear && !_grayRegisters;
+  if ((_planesDiffer || unusedGrayRows) && shownFrame) syncPlanes(bus, shownFrame);
   _planesDiffer = false;
+  // An open pass cannot go on after the sync overwrote its rows.
+  _grayPass = false;
   powerOffController(bus);
   bus.cmd(CMD_DEEP_SLEEP);
   bus.data(DEEP_SLEEP_MODE1);

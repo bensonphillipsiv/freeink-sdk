@@ -827,6 +827,14 @@ void FreeInkDisplay::displayWindow(uint16_t x, uint16_t y, uint16_t w, uint16_t 
 }
 
 void FreeInkDisplay::displayGrayBuffer(bool turnOffScreen, const unsigned char* lut, bool factoryMode) {
+  displayGrayImpl(turnOffScreen, lut, factoryMode, /*async=*/false);
+}
+
+void FreeInkDisplay::displayGrayBufferAsync(bool turnOffScreen) {
+  displayGrayImpl(turnOffScreen, nullptr, false, /*async=*/true);
+}
+
+void FreeInkDisplay::displayGrayImpl(bool turnOffScreen, const unsigned char* lut, bool factoryMode, bool async) {
 #if defined(SSD1677_PROBE_DEBUG) && SSD1677_PROBE_DEBUG
   Serial.printf("[EPD] displayGrayBuffer\n");
 #endif
@@ -842,7 +850,14 @@ void FreeInkDisplay::displayGrayBuffer(bool turnOffScreen, const unsigned char* 
       cancelGrayscalePass();
       return;
     }
-    _driver->displayGray(_bus, frameBuffer, turnOffScreen, nullptr, true);
+    if (async) {
+      // Pending like triggerDisplay(): syncPendingAsync() finishes it through
+      // the driver's displayFinish(), whose frame argument means nothing after
+      // a grey start (PanelDriver::displayGrayStart()).
+      _refreshPending = _driver->displayGrayStart(_bus, frameBuffer, turnOffScreen);
+    } else {
+      _driver->displayGray(_bus, frameBuffer, turnOffScreen, nullptr, true);
+    }
     _inversionDirty = false;
     cancelGrayscalePass();
     return;
