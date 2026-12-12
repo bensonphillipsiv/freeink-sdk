@@ -27,6 +27,11 @@ else
      "$BUILD_DIR/fixtures/minimal/OEBPS/images/pattern.jpg"
 fi
 
+# A committed baseline JPEG with flat black and white bands (testJpegClipping): Glyph's test card, made by
+# firmware/test/host/fixtures/photos/make_card.py textured() (533x300, 4:2:0, quality 30, Pillow 13.0.0); committed
+# because CI may not have Pillow.
+cp ../fixtures/clip_bands_533x300.jpg "$BUILD_DIR/fixtures/minimal/OEBPS/images/clip_bands.jpg"
+
 # Progressive JPEG variant of the pattern (PIL; skipped when absent — the
 # matching test skips itself if the entry is missing from the fixture).
 python3 - "$BUILD_DIR/fixtures/minimal/OEBPS/images" <<'PYEOF2' || true

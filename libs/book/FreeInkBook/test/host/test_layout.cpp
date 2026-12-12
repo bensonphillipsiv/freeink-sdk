@@ -1432,6 +1432,48 @@ void testProgressiveJpeg() {
   CHECK(cap.pixels[24 * 64 + 4] < cap.pixels[24 * 64 + 27]);
 }
 
+// Baseline JPEG with flat black and white bands beside a busy middle (a 533x300 4:2:0 test card, quality 30:
+// left 10% black, right 10% white): TJpgDec's grayscale output is clipped to 0..255 (the patch recorded in
+// src/vendor/tjpgd_impl.c), so values just outside the range never wrap (-1 to 255, 256 to 0) into the bands.
+// Unclipped, this file wraps on both sides at full size and on the white side at 1/8. Rendered at its own size
+// (scale 0, the values reach the sink unscaled) and at 66x37, where the renderer takes TJpgDec's 1/8 output (each
+// pixel a block's DC value) as it is.
+void testJpegClipping() {
+  OpenedBook opened;
+  CHECK(opened.open("minimal.epub"));
+  CHECK(opened.book.zip().find("OEBPS/images/clip_bands.jpg") != nullptr);
+  struct Case {
+    uint16_t width, height;
+    int blackX0, blackX1, whiteX0, whiteX1, y0, y1;   // inside the bands, clear of their inner edges (x 53, 480)
+  };
+  const Case cases[] = {
+      {533, 300, 2, 50, 483, 531, 2, 298},   // full size: scale 0
+      {66, 37, 0, 6, 60, 66, 0, 37},         // 533 >> 3 = 66, 300 >> 3 = 37: scale 3, blocks x 0..47 and 480..527
+  };
+  for (const Case& c : cases) {
+    PageImage img{};
+    img.href = "OEBPS/images/clip_bands.jpg";
+    img.width = c.width;
+    img.height = c.height;
+    static GrayCapture cap;
+    cap = GrayCapture{};
+    const size_t marked = opened.scratch.mark();
+    CHECK_EQ(static_cast<int>(ImageRenderer::render(opened.source, opened.book.zip(), img,
+                                                    opened.scratch, GrayCapture::onRow, &cap)),
+             static_cast<int>(BookStatus::Ok));
+    opened.scratch.release(marked);
+    CHECK_EQ(cap.width, c.width);
+    CHECK_EQ(cap.rows, c.height);
+    int darkInWhite = 0, lightInBlack = 0;
+    for (int y = c.y0; y < c.y1; ++y) {
+      for (int x = c.blackX0; x < c.blackX1; ++x) lightInBlack += cap.pixels[y * c.width + x] > 64;
+      for (int x = c.whiteX0; x < c.whiteX1; ++x) darkInWhite += cap.pixels[y * c.width + x] < 192;
+    }
+    CHECK_EQ(lightInBlack, 0);
+    CHECK_EQ(darkInWhite, 0);
+  }
+}
+
 // Hebrew fixture chapter (ch7): RTL paragraphs with an embedded Latin word,
 // a number, and mirrored parentheses, plus one all-Latin paragraph. Runs are
 // stored in VISUAL order (UAX #9 L2 down to the character), so a plain
@@ -1948,6 +1990,7 @@ int main(int argc, char** argv) {
   testWidowOrphan();
   testImages();
   testProgressiveJpeg();
+  testJpegClipping();
   testImagePrescanMemory();
   testCjk();
   testPlainText();
