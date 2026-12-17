@@ -22,6 +22,29 @@ uint32_t fnv1a(const char* s, uint32_t len) {
 
 bool isSpace(char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f'; }
 
+bool isCommentStart(const char* p, const char* end) { return p + 1 < end && p[0] == '/' && p[1] == '*'; }
+
+// Past the comment starting at `p` (an unclosed one runs to `end`).
+const char* skipComment(const char* p, const char* end) {
+  p += 2;
+  while (p + 1 < end && !(p[0] == '*' && p[1] == '/')) ++p;
+  return p + 2 <= end ? p + 2 : end;
+}
+
+// The first comma of [p, end) outside a comment, or nullptr.
+const char* findSelectorComma(const char* p, const char* end) {
+  while (p < end) {
+    if (isCommentStart(p, end)) {
+      p = skipComment(p, end);
+    } else if (*p == ',') {
+      return p;
+    } else {
+      ++p;
+    }
+  }
+  return nullptr;
+}
+
 struct Cursor {
   const char* p;
   const char* end;
@@ -211,17 +234,19 @@ void parseDeclarations(const char* text, uint32_t len, CssDecl* decl) {
   }
 }
 
-// Parses one simple selector token ("p", ".note", "p.note"). Returns false
-// if it uses anything unsupported (#id, :pseudo, [attr], *…).
+// Parses one simple selector token ("p", ".note", "p.note", "*"). Returns
+// false if it uses anything unsupported (#id, :pseudo, [attr], …).
 bool parseSimpleSelector(const char* sel, uint32_t len, uint32_t* elemHash,
                          uint32_t* classHash) {
   *elemHash = 0;
   *classHash = 0;
-  if (len == 1 && sel[0] == '*') return true;
   uint32_t i = 0;
-  const uint32_t elemStart = i;
-  while (i < len && sel[i] != '.' && sel[i] != '#' && sel[i] != ':' && sel[i] != '[') ++i;
-  if (i > elemStart) *elemHash = fnv1a(sel + elemStart, i - elemStart);
+  if (len > 0 && sel[0] == '*') {
+    i = 1;  // the universal selector: any element, "*.note" as ".note"
+  } else {
+    while (i < len && sel[i] != '.' && sel[i] != '#' && sel[i] != ':' && sel[i] != '[') ++i;
+    if (i > 0) *elemHash = fnv1a(sel, i);
+  }
   if (i < len && sel[i] == '.') {
     ++i;
     const uint32_t clsStart = i;
@@ -254,10 +279,79 @@ void CssDecl::applyOver(const CssDecl& over) {
 bool CssStylesheetBuilder::begin(Arena& arena) {
   arena_ = &arena;
   rules_ = arena.allocArray<CssRule>(kMaxRules);
+  compounds_ = arena.allocArray<CssCompound>(kMaxCompounds);
   ruleCount_ = 0;
+  compoundCount_ = 0;
   skippedSheets_ = 0;
   contentHash_ = 2166136261u;
+  if (compounds_ == nullptr) rules_ = nullptr;  // stay inert as a whole
   return rules_ != nullptr;
+}
+
+// Adds one selector of a comma list, [sel, end). The selector is split into
+// compounds joined by combinators; the rightmost is the rule's subject and
+// the rest go to the compound pool, nearest the subject first. Comments count
+// as whitespace. A selector with a compound parseSimpleSelector() refuses, a
+// sibling combinator, or a chain past kMaxChain is dropped whole.
+void CssStylesheetBuilder::addSelector(const char* sel, const char* end, const CssDecl& decl) {
+  struct Part {
+    uint32_t elemHash;
+    uint32_t classHash;
+    CssCombinator combinator;  // relation to the next part on the right
+  };
+  Part parts[kMaxChain + 1];
+  uint8_t count = 0;
+  bool pendingChild = false;
+  const char* p = sel;
+  for (;;) {
+    while (p < end && (isSpace(*p) || *p == '>' || *p == '+' || *p == '~' || isCommentStart(p, end))) {
+      if (isCommentStart(p, end)) {
+        p = skipComment(p, end);
+        continue;
+      }
+      if (*p == '+' || *p == '~') return;  // sibling combinators are not supported
+      if (*p == '>') {
+        if (pendingChild || count == 0) return;  // "> >" or a leading '>'
+        pendingChild = true;
+      }
+      ++p;
+    }
+    if (p >= end) break;
+    const char* tokStart = p;
+    while (p < end && !isSpace(*p) && *p != '>' && *p != '+' && *p != '~' && !isCommentStart(p, end)) {
+      ++p;
+    }
+    if (count == kMaxChain + 1) return;
+    Part& part = parts[count];
+    if (!parseSimpleSelector(tokStart, static_cast<uint32_t>(p - tokStart), &part.elemHash,
+                             &part.classHash)) {
+      return;
+    }
+    if (count > 0) {
+      parts[count - 1].combinator = pendingChild ? CssCombinator::Child : CssCombinator::Descendant;
+    }
+    pendingChild = false;
+    ++count;
+  }
+  if (count == 0 || pendingChild) return;  // empty, or a trailing '>'
+  if (ruleCount_ >= kMaxRules) return;
+
+  uint16_t chain = kCssNoChain;
+  const uint8_t ancestors = static_cast<uint8_t>(count - 1);
+  if (ancestors > 0) {
+    if (compoundCount_ + ancestors > kMaxCompounds) return;
+    chain = compoundCount_;
+    for (int i = ancestors - 1; i >= 0; --i) {
+      CssCompound& c = compounds_[compoundCount_++];
+      memset(&c, 0, sizeof(c));  // padding too: a stored sheet is byte-for-byte reproducible
+      c.elemHash = parts[i].elemHash;
+      c.classHash = parts[i].classHash;
+      c.combinator = parts[i].combinator;
+      c.last = i == 0 ? 1 : 0;
+    }
+  }
+  const Part& subject = parts[count - 1];
+  rules_[ruleCount_++] = CssRule{subject.elemHash, subject.classHash, decl, chain};
 }
 
 void CssStylesheetBuilder::addText(const char* css, uint32_t len) {
@@ -304,28 +398,12 @@ void CssStylesheetBuilder::addText(const char* css, uint32_t len) {
     CssDecl decl;
     parseDeclarations(declStart, static_cast<uint32_t>(declEnd - declStart), &decl);
 
-    // One rule per selector in the comma list; the rightmost simple selector
-    // of each descendant chain is what we match.
+    // One rule per selector in the comma list.
     const char* s = selStart;
     while (s < selEnd) {
-      const char* comma = static_cast<const char*>(memchr(s, ',', selEnd - s));
+      const char* comma = findSelectorComma(s, selEnd);
       const char* end = comma != nullptr ? comma : selEnd;
-      // Trim and take the last whitespace-separated token.
-      const char* tokEnd = end;
-      while (tokEnd > s && isSpace(tokEnd[-1])) --tokEnd;
-      const char* tokStart = tokEnd;
-      while (tokStart > s && !isSpace(tokStart[-1]) && tokStart[-1] != '>' &&
-             tokStart[-1] != '+' && tokStart[-1] != '~') {
-        --tokStart;
-      }
-      uint32_t elemHash = 0;
-      uint32_t classHash = 0;
-      if (tokEnd > tokStart &&
-          parseSimpleSelector(tokStart, static_cast<uint32_t>(tokEnd - tokStart), &elemHash,
-                              &classHash) &&
-          ruleCount_ < kMaxRules) {
-        rules_[ruleCount_++] = CssRule{elemHash, classHash, decl};
-      }
+      addSelector(s, end, decl);
       s = comma != nullptr ? comma + 1 : selEnd;
     }
   }
@@ -368,6 +446,8 @@ CssStylesheet CssStylesheetBuilder::finish() {
   CssStylesheet sheet;
   sheet.rules = rules_;
   sheet.ruleCount = ruleCount_;
+  sheet.compounds = compounds_;
+  sheet.compoundCount = compoundCount_;
   sheet.contentHash = contentHash_;
   return sheet;
 }
@@ -378,8 +458,97 @@ CssDecl parseInlineStyle(const char* text) {
   return decl;
 }
 
+CssAncestor cssAncestorFor(const char* elementLocalName, const char* classAttr) {
+  CssAncestor out;
+  if (elementLocalName != nullptr) {
+    out.elemHash = fnv1a(elementLocalName, static_cast<uint32_t>(strlen(elementLocalName)));
+  }
+  if (classAttr != nullptr) {
+    const char* p = classAttr;
+    while (*p != '\0' && out.classCount < kCssAncestorClasses) {
+      while (*p != '\0' && isSpace(*p)) ++p;
+      const char* start = p;
+      while (*p != '\0' && !isSpace(*p)) ++p;
+      if (p > start) {
+        out.classHashes[out.classCount++] = fnv1a(start, static_cast<uint32_t>(p - start));
+      }
+    }
+  }
+  return out;
+}
+
+namespace {
+
+bool compoundMatches(const CssCompound& c, const CssAncestor& level) {
+  if (c.elemHash != 0 && c.elemHash != level.elemHash) return false;
+  if (c.classHash == 0) return true;
+  for (uint8_t k = 0; k < level.classCount; ++k) {
+    if (level.classHashes[k] == c.classHash) return true;
+  }
+  return false;
+}
+
+enum class ChainResult : uint8_t {
+  Matched,
+  Failed,          // not at this position; a candidate further out may match
+  OutOfAncestors,  // a compound ran out of levels: no candidate further out can match
+};
+
+// Matches the chain from compound `c` leftwards, where the element on the
+// compound's right sits at `right` (ancestors.count for the subject itself,
+// else an index into ancestors.levels). A descendant combinator tries each
+// matching level outwards, so a later child combinator that fails sends the
+// search back to the next candidate. Once a compound to the left has run out
+// of levels, a candidate further out leaves it fewer still, so the search
+// stops there: the cost stays linear in the levels for every chain.
+ChainResult chainMatches(const CssStylesheet& sheet, uint16_t c, const CssAncestors& ancestors,
+                         int right) {
+  if (c >= sheet.compoundCount) return ChainResult::OutOfAncestors;
+  const CssCompound& compound = sheet.compounds[c];
+  const bool rightIsSubject = right == ancestors.count;
+  const uint16_t next = static_cast<uint16_t>(c + 1);
+  if (compound.combinator == CssCombinator::Child) {
+    if (rightIsSubject && !ancestors.complete) return ChainResult::Failed;  // the parent was not kept
+    const int at = right - 1;
+    if (at < 0) return ChainResult::OutOfAncestors;
+    if (!compoundMatches(compound, ancestors.levels[at])) return ChainResult::Failed;
+    return compound.last != 0 ? ChainResult::Matched : chainMatches(sheet, next, ancestors, at);
+  }
+  for (int at = right - 1; at >= 0; --at) {
+    if (!compoundMatches(compound, ancestors.levels[at])) continue;
+    if (compound.last != 0) return ChainResult::Matched;
+    const ChainResult rest = chainMatches(sheet, next, ancestors, at);
+    if (rest != ChainResult::Failed) return rest;
+  }
+  return ChainResult::OutOfAncestors;
+}
+
+// Classes weigh more than any number of elements; a chain holds at most
+// kMaxChain + 1 compounds, so elements never reach the class field.
+uint16_t specificityOf(const CssStylesheet& sheet, const CssRule& rule) {
+  uint16_t classes = rule.classHash != 0 ? 1 : 0;
+  uint16_t elements = rule.elemHash != 0 ? 1 : 0;
+  if (rule.chain != kCssNoChain) {
+    for (uint16_t c = rule.chain; c < sheet.compoundCount; ++c) {
+      const CssCompound& compound = sheet.compounds[c];
+      if (compound.classHash != 0) ++classes;
+      if (compound.elemHash != 0) ++elements;
+      if (compound.last != 0) break;
+    }
+  }
+  return static_cast<uint16_t>(classes * 16 + elements);
+}
+
+}  // namespace
+
 CssDecl cascadeFor(const CssStylesheet& sheet, const char* elementLocalName,
                    const char* classAttr, const CssDecl* inlineDecl) {
+  return cascadeFor(sheet, elementLocalName, classAttr, inlineDecl, CssAncestors{});
+}
+
+CssDecl cascadeFor(const CssStylesheet& sheet, const char* elementLocalName,
+                   const char* classAttr, const CssDecl* inlineDecl,
+                   const CssAncestors& ancestors) {
   const uint32_t elemHash =
       elementLocalName != nullptr
           ? fnv1a(elementLocalName, static_cast<uint32_t>(strlen(elementLocalName)))
@@ -398,7 +567,7 @@ CssDecl cascadeFor(const CssStylesheet& sheet, const char* elementLocalName,
     }
   }
 
-  auto ruleMatches = [&](const CssRule& rule) {
+  auto subjectMatches = [&](const CssRule& rule) {
     if (rule.elemHash != 0 && rule.elemHash != elemHash) return false;
     if (rule.classHash != 0) {
       for (uint32_t c = 0; c < classCount; ++c) {
@@ -406,18 +575,43 @@ CssDecl cascadeFor(const CssStylesheet& sheet, const char* elementLocalName,
       }
       return false;
     }
-    return rule.elemHash != 0 || rule.classHash != 0;  // reject the empty selector
+    // `*` matches as the subject of a chain; alone it is the empty selector.
+    return rule.elemHash != 0 || rule.chain != kCssNoChain;
   };
 
-  CssDecl out;
-  // Specificity passes: element-only, class-only, element+class, inline.
-  for (int pass = 0; pass < 3; ++pass) {
-    for (uint16_t r = 0; r < sheet.ruleCount; ++r) {
-      const CssRule& rule = sheet.rules[r];
-      const int spec = rule.classHash != 0 ? (rule.elemHash != 0 ? 2 : 1) : 0;
-      if (spec != pass || !ruleMatches(rule)) continue;
-      out.applyOver(rule.decl);
+  // Match every rule once, then apply the matches by ascending specificity,
+  // each level in source order.
+  constexpr uint16_t kMaxRules = CssStylesheetBuilder::kMaxRules;
+  const uint16_t ruleCount = sheet.ruleCount < kMaxRules ? sheet.ruleCount : kMaxRules;
+  uint32_t matched[(kMaxRules + 31) / 32] = {};
+  bool any = false;
+  for (uint16_t r = 0; r < ruleCount; ++r) {
+    const CssRule& rule = sheet.rules[r];
+    if (!subjectMatches(rule)) continue;
+    if (rule.chain != kCssNoChain &&
+        chainMatches(sheet, rule.chain, ancestors, static_cast<int>(ancestors.count)) !=
+            ChainResult::Matched) {
+      continue;
     }
+    matched[r / 32] |= 1u << (r % 32);
+    any = true;
+  }
+
+  CssDecl out;
+  uint32_t level = 0;  // the specificity applied in this pass
+  while (any) {
+    uint32_t next = 0xFFFFFFFFu;
+    for (uint16_t r = 0; r < ruleCount; ++r) {
+      if ((matched[r / 32] & (1u << (r % 32))) == 0) continue;
+      const uint32_t spec = specificityOf(sheet, sheet.rules[r]);
+      if (spec == level) {
+        out.applyOver(sheet.rules[r].decl);
+      } else if (spec > level && spec < next) {
+        next = spec;
+      }
+    }
+    if (next == 0xFFFFFFFFu) break;
+    level = next;
   }
   if (inlineDecl != nullptr) out.applyOver(*inlineDecl);
   return out;

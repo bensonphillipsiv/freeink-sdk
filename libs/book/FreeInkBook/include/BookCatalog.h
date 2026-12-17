@@ -40,7 +40,8 @@
 //                (row i describes entryRecords[i]; rows are hash-sorted)
 //   meta         title\0 author\0 language\0 identifier\0 + cssCount x u16
 //   cssRules     the compacted stylesheet: ruleCount x sizeof(CssRule) POD
-//                rows (parsed from every CSS entry at build time)
+//                rows (parsed from every CSS entry at build time), then
+//                cssCompoundCount x sizeof(CssCompound) selector-chain rows
 //   footer       section offsets/counts + fingerprint + 'F''I''B''C'
 
 #include <stddef.h>

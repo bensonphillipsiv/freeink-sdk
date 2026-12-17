@@ -752,12 +752,19 @@ class LayoutEngine : public XmlHandler {
     if (strcmp(local, "body") == 0) {
       inBody_ = true;
       // Books style body{} heavily (font-size, text-align); apply it as the
-      // root of the element stack.
-      if (params_.stylesheet != nullptr) {
+      // root of the element stack, where it is also the outermost ancestor
+      // selectors see. A chapter's <style> blocks sit in <head>, so its
+      // sheet is complete by now.
+      if (params_.stylesheet != nullptr || chapterSheet_.ruleCount > 0) {
+        const char* bodyClass = attrLocal(atts, "class");
         CssDecl bodyDecl = elementDefaults("body");
-        bodyDecl.applyOver(cascadeFor(*params_.stylesheet, "body", attrLocal(atts, "class"),
-                                      nullptr));
-        pushState(bodyDecl);
+        if (params_.stylesheet != nullptr) {
+          bodyDecl.applyOver(cascadeFor(*params_.stylesheet, "body", bodyClass, nullptr));
+        }
+        if (chapterSheet_.ruleCount > 0) {
+          bodyDecl.applyOver(cascadeFor(chapterSheet_, "body", bodyClass, nullptr));
+        }
+        pushState(bodyDecl, cssAncestorFor("body", bodyClass));
         latchParagraphFromStack();
       }
       return;
@@ -775,14 +782,20 @@ class LayoutEngine : public XmlHandler {
       hasInline = true;
     }
     const char* cls = attrLocal(atts, "class");
+    // The open elements, for descendant and child selectors. stack_[0] is the
+    // root state, not an element.
+    CssAncestors ancestors;
+    ancestors.levels = ancestors_ + 1;
+    ancestors.count = stackTop_;
+    ancestors.complete = stackOverflow_ == 0;
     if (params_.stylesheet != nullptr) {
-      decl.applyOver(cascadeFor(*params_.stylesheet, local, cls, nullptr));
+      decl.applyOver(cascadeFor(*params_.stylesheet, local, cls, nullptr, ancestors));
     }
     if (chapterSheet_.ruleCount > 0) {
-      decl.applyOver(cascadeFor(chapterSheet_, local, cls, nullptr));
+      decl.applyOver(cascadeFor(chapterSheet_, local, cls, nullptr, ancestors));
     }
     if (hasInline) decl.applyOver(inlineDecl);
-    pushState(decl);
+    pushState(decl, cssAncestorFor(local, cls));
     if (decl.marginLeftPct >= 0) {
       pendingMarginRootPct_ += static_cast<uint32_t>(currentSizePct()) *
                                static_cast<uint16_t>(decl.marginLeftPct) / 100;
@@ -941,7 +954,7 @@ class LayoutEngine : public XmlHandler {
 
   // --- style stack ----------------------------------------------------------
 
-  void pushState(const CssDecl& decl) {
+  void pushState(const CssDecl& decl, const CssAncestor& element) {
     const ElemState& parent = stack_[stackTop_];
     ElemState next = parent;
     if (decl.sizePct != 0) {
@@ -966,6 +979,7 @@ class LayoutEngine : public XmlHandler {
     if (decl.displayNone == 1) next.displayNone = true;
     if (stackTop_ + 1 < kMaxElemDepth) {
       stack_[++stackTop_] = next;
+      ancestors_[stackTop_] = element;
     } else {
       ++stackOverflow_;  // deeper levels inherit the top unchanged
     }
@@ -1791,6 +1805,7 @@ class LayoutEngine : public XmlHandler {
   bool continued_ = false;
 
   ElemState stack_[kMaxElemDepth];
+  CssAncestor ancestors_[kMaxElemDepth];  // the element of each stack_ entry, for selectors
   uint8_t stackTop_ = 0;
   int stackOverflow_ = 0;
   int depth_ = 0;

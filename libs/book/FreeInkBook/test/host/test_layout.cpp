@@ -12,6 +12,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <initializer_list>
 #include <string>
 
 namespace {
@@ -279,7 +280,7 @@ void testMemoryIndependence() {
 #elif FREEINK_BOOK_PROFILE == FREEINK_BOOK_PROFILE_LARGE
   constexpr size_t kCeiling = 256 * 1024;
 #else
-  constexpr size_t kCeiling = 152 * 1024;
+  constexpr size_t kCeiling = 156 * 1024;
 #endif
   CHECK(bigPages > 10);                             // the big chapter really paginated
   CHECK(highWater[1] < kCeiling);                   // absolute ceiling
@@ -572,13 +573,379 @@ void testCssUnit() {
   CHECK(h1.align == TextAlign::Justify);
   CHECK_EQ(h1.sizePct, 150);
 
-  // "div > p" matches its rightmost simple selector (p).
-  CHECK_EQ(cascadeFor(sheet, "p", nullptr, nullptr).styleItalic, 1);
+  // "div > p" holds a chain: with no ancestors it never matches, under a div
+  // it does.
+  CHECK_EQ(cascadeFor(sheet, "p", nullptr, nullptr).styleItalic, -1);
+  const CssAncestor div = cssAncestorFor("div", nullptr);
+  CssAncestors underDiv;
+  underDiv.levels = &div;
+  underDiv.count = 1;
+  CHECK_EQ(cascadeFor(sheet, "p", nullptr, nullptr, underDiv).styleItalic, 1);
 
   const CssDecl inlineDecl = parseInlineStyle("font-weight:bold; font-size: 2em");
   CssDecl withInline = cascadeFor(sheet, "p", "big", &inlineDecl);
   CHECK_EQ(withInline.sizePct, 200);  // inline beats class
   CHECK_EQ(withInline.weightBold, 1);
+}
+
+// Builds a stylesheet from one CSS string into `arena`.
+CssStylesheet sheetFrom(Arena& arena, const char* css) {
+  CssStylesheetBuilder builder;
+  CHECK(builder.begin(arena));
+  builder.addText(css, static_cast<uint32_t>(std::strlen(css)));
+  return builder.finish();
+}
+
+// An ancestor list, outermost first, from "name.class" strings.
+struct Path {
+  CssAncestor levels[24];
+  CssAncestors view;
+
+  Path(std::initializer_list<const char*> names) {
+    uint8_t n = 0;
+    for (const char* name : names) {
+      const char* dot = std::strchr(name, '.');
+      char elem[32];
+      const size_t len = dot != nullptr ? static_cast<size_t>(dot - name) : std::strlen(name);
+      std::memcpy(elem, name, len);
+      elem[len] = '\0';
+      levels[n++] = cssAncestorFor(elem, dot != nullptr ? dot + 1 : nullptr);
+    }
+    view.levels = levels;
+    view.count = n;
+  }
+};
+
+void testCssSelectorChains() {
+  static uint8_t buf[32 * 1024];
+
+  // Descendant: any depth; a class on the ancestor is required when written.
+  {
+    Arena arena(buf, sizeof(buf));
+    const CssStylesheet sheet = sheetFrom(arena, "section.hide p { display: none }");
+    CHECK_EQ(sheet.ruleCount, 1);
+    CHECK_EQ(sheet.compoundCount, 1);
+    CHECK_EQ(cascadeFor(sheet, "p", nullptr, nullptr, Path{"body", "section.hide", "div"}.view)
+                 .displayNone,
+             1);
+    CHECK_EQ(cascadeFor(sheet, "p", nullptr, nullptr, Path{"body", "section", "div"}.view)
+                 .displayNone,
+             -1);
+    CHECK_EQ(cascadeFor(sheet, "p", nullptr, nullptr, Path{"body"}.view).displayNone, -1);
+    // The selector's subject must still match: a bare <p> with no ancestors is untouched.
+    CHECK_EQ(cascadeFor(sheet, "p", nullptr, nullptr).displayNone, -1);
+    CHECK_EQ(cascadeFor(sheet, "h1", nullptr, nullptr, Path{"section.hide"}.view).displayNone,
+             -1);
+    // A class among several on the ancestor.
+    CHECK_EQ(cascadeFor(sheet, "p", nullptr, nullptr, Path{"section.a hide b"}.view)
+                 .displayNone,
+             1);
+  }
+
+  // Child: the parent only.
+  {
+    Arena arena(buf, sizeof(buf));
+    const CssStylesheet sheet = sheetFrom(arena, "blockquote > p { font-style: italic }");
+    CHECK_EQ(cascadeFor(sheet, "p", nullptr, nullptr, Path{"blockquote"}.view).styleItalic, 1);
+    CHECK_EQ(cascadeFor(sheet, "p", nullptr, nullptr, Path{"blockquote", "div"}.view)
+                 .styleItalic,
+             -1);
+    // `>` written without spaces.
+    Arena arena2(buf, sizeof(buf));
+    const CssStylesheet tight = sheetFrom(arena2, "blockquote>p{font-style:italic}");
+    CHECK_EQ(cascadeFor(tight, "p", nullptr, nullptr, Path{"blockquote"}.view).styleItalic, 1);
+  }
+
+  // A child then a descendant: "section > div p". The nearest div is not a
+  // section's child, an outer one is, so the match backtracks to it.
+  {
+    Arena arena(buf, sizeof(buf));
+    const CssStylesheet sheet = sheetFrom(arena, "section > div p { font-weight: bold }");
+    CHECK_EQ(sheet.compoundCount, 2);
+    CHECK_EQ(cascadeFor(sheet, "p", nullptr, nullptr,
+                        Path{"section", "div", "aside", "div", "span"}.view)
+                 .weightBold,
+             1);
+    CHECK_EQ(cascadeFor(sheet, "p", nullptr, nullptr, Path{"section", "aside", "div"}.view)
+                 .weightBold,
+             -1);
+    // Backtracking on a child step: "div > span p" with two span candidates.
+    Arena arena2(buf, sizeof(buf));
+    const CssStylesheet two = sheetFrom(arena2, "div > span p { font-weight: bold }");
+    CHECK_EQ(cascadeFor(two, "p", nullptr, nullptr, Path{"div", "span", "em", "span"}.view)
+                 .weightBold,
+             1);
+    CHECK_EQ(cascadeFor(two, "p", nullptr, nullptr, Path{"div", "em", "span", "span"}.view)
+                 .weightBold,
+             -1);
+  }
+
+  // `*` as the subject of a chain matches any element there; alone it stays
+  // the empty selector and matches nothing.
+  {
+    Arena arena(buf, sizeof(buf));
+    const CssStylesheet sheet =
+        sheetFrom(arena, "hgroup > * { margin-top: 0 } * { font-weight: bold }");
+    CHECK_EQ(cascadeFor(sheet, "p", nullptr, nullptr, Path{"hgroup"}.view).marginTopPct, 0);
+    CHECK_EQ(cascadeFor(sheet, "h2", nullptr, nullptr, Path{"hgroup"}.view).marginTopPct, 0);
+    CHECK_EQ(cascadeFor(sheet, "p", nullptr, nullptr, Path{"section"}.view).marginTopPct, -1);
+    CHECK_EQ(cascadeFor(sheet, "p", nullptr, nullptr, Path{"hgroup"}.view).weightBold, -1);
+  }
+
+  // Anything unsupported anywhere in a chain drops the whole selector; the
+  // other selectors of the list stay.
+  {
+    Arena arena(buf, sizeof(buf));
+    const CssStylesheet sheet = sheetFrom(arena,
+                                          "h2 + p { text-indent: 0 }\n"
+                                          "h2 ~ p { text-indent: 0 }\n"
+                                          "a[href] p { text-indent: 0 }\n"
+                                          "div p:first-child { text-indent: 0 }\n"
+                                          ":root p { text-indent: 0 }\n"
+                                          "#main p { text-indent: 0 }\n"
+                                          "p > { text-indent: 0 }\n"
+                                          "> p { text-indent: 0 }\n"
+                                          "div > > p { text-indent: 0 }\n"
+                                          "header > * + p, em { font-style: italic }\n");
+    CHECK_EQ(sheet.ruleCount, 1);  // em
+    CHECK_EQ(sheet.compoundCount, 0);
+    CHECK_EQ(cascadeFor(sheet, "p", nullptr, nullptr, Path{"div", "h2"}.view).textIndentPct, -1);
+    CHECK_EQ(cascadeFor(sheet, "em", nullptr, nullptr).styleItalic, 1);
+  }
+
+  // Specificity counts the whole chain, then source order breaks ties.
+  {
+    Arena arena(buf, sizeof(buf));
+    const CssStylesheet sheet = sheetFrom(arena,
+                                          "section.note p { text-indent: 2em }\n"  // 1 class 2 elems
+                                          "p.first { text-indent: 3em }\n"         // 1 class 1 elem
+                                          "div p { text-indent: 4em }\n"           // 2 elems
+                                          "p { text-indent: 1em }\n");             // 1 elem
+    const Path path{"section.note", "div"};
+    // section.note p (1,2) beats p.first (1,1), which beats div p (0,2).
+    CHECK_EQ(cascadeFor(sheet, "p", "first", nullptr, path.view).textIndentPct, 200);
+    CHECK_EQ(cascadeFor(sheet, "p", "first", nullptr, Path{"div"}.view).textIndentPct, 300);
+    CHECK_EQ(cascadeFor(sheet, "p", nullptr, nullptr, Path{"div"}.view).textIndentPct, 400);
+    CHECK_EQ(cascadeFor(sheet, "p", nullptr, nullptr, Path{"aside"}.view).textIndentPct, 100);
+
+    Arena arena2(buf, sizeof(buf));
+    const CssStylesheet ties = sheetFrom(arena2,
+                                         "div p { text-indent: 5em }\n"
+                                         "section p { text-indent: 6em }\n");
+    CHECK_EQ(cascadeFor(ties, "p", nullptr, nullptr, Path{"section", "div"}.view).textIndentPct,
+             600);
+  }
+
+  // Past a bounded stack (complete = false) the element's nearest ancestors
+  // are missing: a child rule fails, a descendant rule matches what was kept.
+  {
+    Arena arena(buf, sizeof(buf));
+    const CssStylesheet sheet = sheetFrom(arena,
+                                          "div > p { font-style: italic }\n"
+                                          "section p { font-weight: bold }\n");
+    Path path{"section", "div"};
+    CHECK_EQ(cascadeFor(sheet, "p", nullptr, nullptr, path.view).styleItalic, 1);
+    path.view.complete = false;
+    CHECK_EQ(cascadeFor(sheet, "p", nullptr, nullptr, path.view).styleItalic, -1);
+    CHECK_EQ(cascadeFor(sheet, "p", nullptr, nullptr, path.view).weightBold, 1);
+  }
+
+  // A chain longer than kMaxChain is dropped.
+  {
+    Arena arena(buf, sizeof(buf));
+    const CssStylesheet sheet =
+        sheetFrom(arena, "a b c d e f g h p { font-weight: bold } a b c d e f g h i p { x: y }");
+    CHECK_EQ(sheet.ruleCount, 1);
+    CHECK_EQ(sheet.compoundCount, 8);
+  }
+
+  // Comments are whitespace inside a selector, a comma in one included.
+  {
+    Arena arena(buf, sizeof(buf));
+    const CssStylesheet sheet = sheetFrom(arena,
+                                          "h1, /* a, b */ p { font-style: italic }\n"
+                                          "div /* x */ em { font-weight: bold }\n"
+                                          "span /* trailing */ { text-indent: 2em }\n"
+                                          "aside/**/>/**/b { text-indent: 3em }\n");
+    CHECK_EQ(sheet.ruleCount, 5);
+    CHECK_EQ(sheet.compoundCount, 2);  // div and aside: no comment stored as a compound
+    CHECK_EQ(cascadeFor(sheet, "p", nullptr, nullptr).styleItalic, 1);
+    CHECK_EQ(cascadeFor(sheet, "h1", nullptr, nullptr).styleItalic, 1);
+    CHECK_EQ(cascadeFor(sheet, "em", nullptr, nullptr, Path{"div", "i"}.view).weightBold, 1);
+    CHECK_EQ(cascadeFor(sheet, "span", nullptr, nullptr).textIndentPct, 200);
+    CHECK_EQ(cascadeFor(sheet, "b", nullptr, nullptr, Path{"aside"}.view).textIndentPct, 300);
+  }
+
+  // `*` before a class is any element: "*.note" is ".note", in a chain too.
+  {
+    Arena arena(buf, sizeof(buf));
+    const CssStylesheet sheet = sheetFrom(arena,
+                                          "*.note { font-style: italic }\n"
+                                          "div *.note { font-weight: bold }\n"
+                                          "*.box p { text-indent: 2em }\n");
+    CHECK_EQ(cascadeFor(sheet, "span", "note", nullptr).styleItalic, 1);
+    CHECK_EQ(cascadeFor(sheet, "span", nullptr, nullptr).styleItalic, -1);
+    CHECK_EQ(cascadeFor(sheet, "p", "note", nullptr, Path{"div", "em"}.view).weightBold, 1);
+    CHECK_EQ(cascadeFor(sheet, "p", nullptr, nullptr, Path{"section.box"}.view).textIndentPct, 200);
+    // Specificity: `*` counts nothing, so "*.note" is a class alone.
+    Arena arena2(buf, sizeof(buf));
+    const CssStylesheet spec = sheetFrom(arena2, "*.note { text-indent: 1em } span { text-indent: 2em }");
+    CHECK_EQ(cascadeFor(spec, "span", "note", nullptr).textIndentPct, 100);
+  }
+
+  // A chain that cannot match over deep ancestors fails without trying every
+  // way to place its compounds: with 250 levels of <div> and no <section>
+  // outermost, trying each placement of seven divs would not finish.
+  {
+    Arena arena(buf, sizeof(buf));
+    const CssStylesheet sheet = sheetFrom(arena,
+                                          "section div div div div div div div p { font-weight: bold }\n"
+                                          "div > div div > div div p { font-style: italic }\n");
+    static CssAncestor levels[250];
+    for (CssAncestor& level : levels) level = cssAncestorFor("div", nullptr);
+    CssAncestors deep;
+    deep.levels = levels;
+    deep.count = 250;
+    CHECK_EQ(cascadeFor(sheet, "p", nullptr, nullptr, deep).weightBold, -1);
+    CHECK_EQ(cascadeFor(sheet, "p", nullptr, nullptr, deep).styleItalic, 1);
+    levels[0] = cssAncestorFor("section", nullptr);
+    CHECK_EQ(cascadeFor(sheet, "p", nullptr, nullptr, deep).weightBold, 1);
+  }
+
+  CHECK_EQ(sizeof(CssRule), 28u);  // the chain index fits the rule's padding
+}
+
+class StringSource : public BookSource {
+ public:
+  explicit StringSource(const std::string& text) : text_(text) {}
+  int32_t readAt(uint64_t offset, void* dst, uint32_t len) override {
+    if (offset >= text_.size()) return 0;
+    const size_t left = text_.size() - static_cast<size_t>(offset);
+    const uint32_t n = static_cast<uint32_t>(len < left ? len : left);
+    std::memcpy(dst, text_.data() + offset, n);
+    return static_cast<int32_t>(n);
+  }
+  uint64_t size() const override { return text_.size(); }
+
+ private:
+  const std::string& text_;
+};
+
+// Lays out one XHTML body through a session, the way an app does.
+void layoutBody(const std::string& body, const LayoutParams& params, PageSink& sink,
+                const std::string& head = "") {
+  const std::string xhtml =
+      "<?xml version=\"1.0\"?><html xmlns=\"http://www.w3.org/1999/xhtml\">"
+      "<head><title>t</title>" + head + "</head><body>" + body + "</body></html>";
+  StringSource src(xhtml);
+  const ZipEntry entry = ZipEntryReader::rawEntry(static_cast<uint32_t>(xhtml.size()));
+  Arena scratch(scratchBuf, sizeof(scratchBuf));
+  ChapterLayoutSession session;
+  CHECK_EQ(static_cast<int>(session.begin(src, nullptr, src, entry, "ch.xhtml", params, scratch,
+                                          sink)),
+           static_cast<int>(BookStatus::Ok));
+  while (!session.done()) {
+    CHECK_EQ(static_cast<int>(session.step(4)), static_cast<int>(BookStatus::Ok));
+  }
+}
+
+// A rule that hides one section's paragraphs leaves every other paragraph on
+// the page; past the element stack's depth a child rule stops matching.
+void testChainedSelectorsInLayout() {
+  static uint8_t sheetBuf[32 * 1024];
+  FakeFont font;
+  {
+    Arena sheetArena(sheetBuf, sizeof(sheetBuf));
+    const CssStylesheet sheet = sheetFrom(sheetArena, "section.x p { display: none }");
+    LayoutParams params = stickyParams(font);
+    params.stylesheet = &sheet;
+
+    CollectSink hidden(params, font);
+    layoutBody("<section class=\"x\"><p>Hidden words.</p></section>", params, hidden);
+    CHECK_EQ(hidden.pages, 0u);
+
+    CollectSink mixed(params, font);
+    layoutBody("<section class=\"x\"><p>Hidden words.</p></section><p>Shown words.</p>"
+               "<section><p>Also shown.</p></section>",
+               params, mixed);
+    CHECK_EQ(mixed.pages, 1u);
+    CHECK(std::strstr(mixed.text, "Shown words.") != nullptr);
+    CHECK(std::strstr(mixed.text, "Also shown.") != nullptr);
+    CHECK(std::strstr(mixed.text, "Hidden") == nullptr);
+  }
+  {
+    Arena sheetArena(sheetBuf, sizeof(sheetBuf));
+    const CssStylesheet sheet = sheetFrom(sheetArena,
+                                          "div > p { font-style: italic }\n"
+                                          "section p { font-weight: bold }\n");
+    LayoutParams params = stickyParams(font);
+    params.stylesheet = &sheet;
+
+    CollectSink shallow(params, font);
+    layoutBody("<section><div><p>Near.</p></div></section>", params, shallow);
+    CHECK(shallow.italicRuns > 0);
+    CHECK(shallow.boldRuns > 0);
+  }
+
+  // A chapter's own <style> sheet matches chains too, <body> among the
+  // ancestors even with no book stylesheet.
+  {
+    LayoutParams params = stickyParams(font);
+    CollectSink styled(params, font);
+    layoutBody("<section class=\"x\"><p>Hidden words.</p></section><p>Shown words.</p>", params,
+               styled, "<style>section.x p { display: none } body p { font-weight: bold }</style>");
+    CHECK_EQ(styled.pages, 1u);
+    CHECK(std::strstr(styled.text, "Shown words.") != nullptr);
+    CHECK(std::strstr(styled.text, "Hidden") == nullptr);
+    CHECK(styled.boldRuns > 0);
+
+    // The chapter sheet's own body rules style <body>, and its text inherits them.
+    CollectSink bodyStyled(params, font);
+    layoutBody("<p>Slanted words.</p>", params, bodyStyled,
+               "<style>body { font-style: italic }</style>");
+    CHECK_EQ(bodyStyled.pages, 1u);
+    CHECK(bodyStyled.italicRuns > 0);
+  }
+
+  // Past the element stack's depth. An element there is not pushed, but its
+  // own block spacing still comes from its cascade, so the deep line's
+  // baseline shows which rule matched: the <p>'s parent is not on the stack
+  // (a child rule fails), the section is (a descendant rule matches).
+  struct FirstLineSink : PageSink {
+    bool onPage(const Page& page) override {
+      for (uint16_t r = 0; r < page.runCount; ++r) {
+        if (baseline < 0 && std::strncmp(page.runs[r].text, "Deep", 4) == 0) {
+          baseline = page.runs[r].baselineY;
+        }
+      }
+      return true;
+    }
+    int baseline = -1;
+  };
+  std::string deep = "<p>Lead.</p><section>";
+  for (int i = 0; i < 40; ++i) deep += "<div>";
+  deep += "<p>Deep.</p>";
+  for (int i = 0; i < 40; ++i) deep += "</div>";
+  deep += "</section>";
+  auto deepBaseline = [&](const std::string& body, const char* css) {
+    Arena sheetArena(sheetBuf, sizeof(sheetBuf));
+    const CssStylesheet sheet = sheetFrom(sheetArena, css);
+    LayoutParams params = stickyParams(font);
+    params.stylesheet = &sheet;
+    FirstLineSink sink;
+    layoutBody(body, params, sink);
+    return sink.baseline;
+  };
+  const char* plainCss = "p { margin: 0 }";
+  const char* childCss = "p { margin: 0 } div > p { margin-top: 5em }";
+  const char* descendantCss = "p { margin: 0 } section p { margin-top: 5em }";
+  const std::string shallow = "<p>Lead.</p><section><div><p>Deep.</p></div></section>";
+  const int plain = deepBaseline(shallow, plainCss);
+  CHECK(plain > 0);
+  CHECK(deepBaseline(shallow, childCss) > plain);  // on the stack, the child rule matches
+  CHECK_EQ(deepBaseline(deep, plainCss), plain);
+  CHECK_EQ(deepBaseline(deep, childCss), plain);
+  CHECK(deepBaseline(deep, descendantCss) > plain);
 }
 
 // Builds the fixture book's stylesheet the way an app would: every manifest
@@ -1982,6 +2349,8 @@ int main(int argc, char** argv) {
   testSplitParseArena();
   testChapterLayoutSession();
   testCssUnit();
+  testCssSelectorChains();
+  testChainedSelectorsInLayout();
   testStyledChapter();
   testInlineFontSizes();
   testInlineSizesKeepLineGrid();

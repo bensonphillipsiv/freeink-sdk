@@ -8,6 +8,8 @@ p.right { text-align: right; text-indent: 0; }
 .centered { text-align: center; text-indent: 0; }
 h2.plain { font-weight: normal; }
 .hidden { display: none; }
+/* A chained rule no fixture element matches: the catalog stores its chain. */
+aside.sidebar > p.note { font-weight: bold; }
 
 /* Unsupported constructs that must be ignored, not fatal: */
 @media print { p { margin: 0 } }

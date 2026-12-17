@@ -473,7 +473,8 @@ void testOmnibus() {
 
 // Parses every text/css entry the Book resolves in RAM into a stylesheet, so
 // the catalog's stored stylesheet can be compared rule for rule.
-uint16_t bookStylesheetRuleCount(Book& book, BookSource& source, uint32_t* hashOut) {
+uint16_t bookStylesheetRuleCount(Book& book, BookSource& source, uint32_t* hashOut,
+                                 CssStylesheet* sheetOut = nullptr) {
   Arena sheetArena(scratchBuf + 384 * 1024, 64 * 1024);
   Arena cssScratch(parseBuf, 128 * 1024);
   CssStylesheetBuilder builder;
@@ -490,6 +491,7 @@ uint16_t bookStylesheetRuleCount(Book& book, BookSource& source, uint32_t* hashO
   }
   const CssStylesheet sheet = builder.finish();
   if (hashOut != nullptr) *hashOut = sheet.contentHash;
+  if (sheetOut != nullptr) *sheetOut = sheet;  // its arrays stay in scratchBuf's top 64 KB
   return sheet.ruleCount;
 }
 
@@ -511,7 +513,9 @@ void testStoredStylesheet() {
   CHECK_EQ(static_cast<int>(book.open(source, bookArena, scratch)),
            static_cast<int>(BookStatus::Ok));
   uint32_t bookHash = 0;
-  const uint16_t bookRules = bookStylesheetRuleCount(book, source, &bookHash);
+  CssStylesheet bookSheet;
+  const uint16_t bookRules = bookStylesheetRuleCount(book, source, &bookHash, &bookSheet);
+  CHECK(bookSheet.compoundCount > 0);  // the fixture's `aside.sidebar > p.note`
   CHECK(bookRules > 0);  // the fixture stylesheet has real rules
 
   Arena buildScratch(scratchBuf + 256 * 1024, 128 * 1024);
@@ -536,6 +540,16 @@ void testStoredStylesheet() {
     CHECK(sheet->ruleCount > 0);
     CHECK_EQ(sheet->ruleCount, bookRules);
     CHECK_EQ(sheet->contentHash, bookHash);
+    // The chains come back whole: the rules' chain indices and every compound.
+    CHECK_EQ(sheet->compoundCount, bookSheet.compoundCount);
+    CHECK(sheet->compounds != nullptr);
+    if (sheet->compounds != nullptr && sheet->compoundCount == bookSheet.compoundCount) {
+      CHECK(std::memcmp(sheet->compounds, bookSheet.compounds,
+                        sheet->compoundCount * sizeof(CssCompound)) == 0);
+    }
+    for (uint16_t r = 0; r < sheet->ruleCount && r < bookSheet.ruleCount; ++r) {
+      CHECK_EQ(sheet->rules[r].chain, bookSheet.rules[r].chain);
+    }
     if (pass == 0) {
       firstRules = sheet->ruleCount;
       firstHash = sheet->contentHash;

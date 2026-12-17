@@ -93,7 +93,7 @@ gestures) is a few hundred lines; the storage adapters are ~80.
 | Area | Headers | What it does |
 |---|---|---|
 | Container | `FreeInkBook.h`, `epub/ZipCatalog.h` | ZIP catalog + streaming inflate; OPF metadata/manifest/spine; nav + NCX TOC; DRM detection |
-| CSS | `css/Css.h` | Tolerant subset cascade: element/`.class` selectors, ~15 properties, inline `style=""`, chapter `<style>` blocks, book-level builder |
+| CSS | `css/Css.h` | Tolerant subset cascade: element/`.class`/`*` selectors joined by descendant and child combinators (a selector with anything else is dropped whole), ~15 properties, inline `style=""`, chapter `<style>` blocks, book-level builder |
 | Layout | `layout/ChapterLayout.h` | SAX → block flow → UAX #14 line breaking → two-phase paragraph placement → `PageSink`; `layoutPlainText()` drives the same engine for .txt files |
 | Cache | `cache/PageCache.h` | FIBP page records: generation hash, torn-write detection, char anchors, id-anchor table, per-chapter totals |
 | Fonts | `BookFont.h`, `render/TtfFont.h` | `RenderFont` interface; stb_truetype engine (kerning, ligatures, AA); style-aware `FontChain` |

@@ -26,7 +26,9 @@ namespace {
 // v2: added the stored stylesheet section (compacted CssRule array), so open()
 // never re-parses CSS from the container. Existing v1 catalog.fibc files read
 // as Stale and rebuild.
-constexpr uint32_t kCatalogVersion = 2;
+// v3: the stylesheet section also stores the selector-chain compounds after
+// the rules (cssCompoundCount); a rule's layout changed with it.
+constexpr uint32_t kCatalogVersion = 3;
 constexpr uint32_t kMagic = 0x43424946u;  // 'F''I''B''C' little-endian
 constexpr uint32_t kNoOffset = 0xFFFFFFFFu;
 constexpr uint16_t kNoSpine16 = 0xFFFFu;
@@ -76,9 +78,10 @@ struct Footer {
   uint32_t cssRulesOff;      // file offset of the compacted stylesheet section
   uint32_t cssRuleCount;     // number of CssRule rows stored
   uint32_t cssContentHash;   // stylesheet content hash (feeds layout generation)
+  uint32_t cssCompoundCount; // CssCompound rows stored right after the rules
   uint32_t magic;
 };
-static_assert(sizeof(Footer) == 84, "catalog footer layout");
+static_assert(sizeof(Footer) == 88, "catalog footer layout");
 
 uint16_t le16(const uint8_t* p) { return static_cast<uint16_t>(p[0] | (p[1] << 8)); }
 
@@ -1113,6 +1116,7 @@ BookStatus BookCatalog::build(BookSource& source, CacheStorage& cache, Arena& sc
   // inflate stream uses the parse arena and is released between sheets.
   const uint32_t cssRulesOff = writer.offset();
   uint32_t cssRuleCount = 0;
+  uint32_t cssCompoundCount = 0;
   uint32_t cssContentHash = 0;
   {
     const size_t marked = scratch.mark();
@@ -1131,6 +1135,11 @@ BookStatus BookCatalog::build(BookSource& source, CacheStorage& cache, Arena& sc
       cssContentHash = sheet.contentHash;
       if (sheet.ruleCount > 0) {
         writer.write(sheet.rules, static_cast<uint32_t>(sheet.ruleCount) * sizeof(CssRule));
+        cssCompoundCount = sheet.compoundCount;
+        if (sheet.compoundCount > 0) {
+          writer.write(sheet.compounds,
+                       static_cast<uint32_t>(sheet.compoundCount) * sizeof(CssCompound));
+        }
       }
     }
     scratch.release(marked);
@@ -1157,6 +1166,7 @@ BookStatus BookCatalog::build(BookSource& source, CacheStorage& cache, Arena& sc
   footer.cssRulesOff = cssRulesOff;
   footer.cssRuleCount = cssRuleCount;
   footer.cssContentHash = cssContentHash;
+  footer.cssCompoundCount = cssCompoundCount;
   footer.magic = kMagic;
   writer.write(&footer, sizeof(footer));
 
@@ -1191,7 +1201,8 @@ BookStatus BookCatalog::residentBytes(CacheStorage& cache, size_t* out) {
   if (st != BookStatus::Ok) return st;
   *out = footer.spineCount * sizeof(SpineRec) + footer.entryCount * sizeof(HashRec) +
          footer.metaSize + footer.cssCount * sizeof(ZipEntry) +
-         footer.cssRuleCount * sizeof(CssRule) + 256 /* alignment slack */;
+         footer.cssRuleCount * sizeof(CssRule) + footer.cssCompoundCount * sizeof(CssCompound) +
+         256 /* alignment slack */;
   return BookStatus::Ok;
 }
 
@@ -1291,6 +1302,21 @@ BookStatus BookCatalog::open(BookSource& source, CacheStorage& cache, Arena& boo
     sheet_.rules = rules;
     sheet_.ruleCount = static_cast<uint16_t>(footer.cssRuleCount);
     sheet_.contentHash = footer.cssContentHash;
+    if (footer.cssCompoundCount > 0) {
+      CssCompound* compounds = bookArena.allocArray<CssCompound>(footer.cssCompoundCount);
+      if (compounds == nullptr) {
+        cache_ = nullptr;
+        return BookStatus::OutOfMemory;
+      }
+      if (!readCacheFully(cache,
+                          footer.cssRulesOff + footer.cssRuleCount * sizeof(CssRule), compounds,
+                          footer.cssCompoundCount * sizeof(CssCompound))) {
+        cache_ = nullptr;
+        return BookStatus::IoError;
+      }
+      sheet_.compounds = compounds;
+      sheet_.compoundCount = static_cast<uint16_t>(footer.cssCompoundCount);
+    }
   }
 
   zipView_.owner_ = this;
